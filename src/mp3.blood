@@ -584,7 +584,7 @@ priv fn Mp3Decoder.decode_granule(mut d: Mp3Decoder, h: FrameHeader, granules: [
         rotate(mut d.lines, mut d.side_lines, 0, needed)
     }
     if mid.same_shape(side) {
-        for i in 0..needed { d.lines[i] += d.side_lines[i] }
+        add_to(mut d.lines.slice_mut(0, needed), d.side_lines[0..needed])
         d.shape_lines(mid, h.rate_index)
         d.inverse_mdct(mid, false)
     } else {
@@ -935,11 +935,12 @@ priv fn Mp3Decoder.shape_lines(mut d: Mp3Decoder, g: Granule, rate_index: u64) {
     }
     for band in 1..boundaries + 1 {
         let edge = band * SUBBAND
+        let around = d.lines.slice_mut(edge - 8, edge + 8)
         for j in 0..8 {
-            let below = d.lines[edge - 1 - j]
-            let above = d.lines[edge + j]
-            d.lines[edge - 1 - j] = below * ALIAS[0][j] - above * ALIAS[1][j]
-            d.lines[edge + j] = below * ALIAS[1][j] + above * ALIAS[0][j]
+            let below = around[7 - j]
+            let above = around[8 + j]
+            around[7 - j] = below * ALIAS[0][j] - above * ALIAS[1][j]
+            around[8 + j] = below * ALIAS[1][j] + above * ALIAS[0][j]
         }
     }
 }
@@ -990,15 +991,19 @@ priv fn Mp3Decoder.inverse_mdct(mut d: Mp3Decoder, g: Granule, add: bool) {
     // Every other sample of every other subband is negated.
     let one = 1.0f32
     let flip = std.simd.f32x8.from_array([one, -one, one, -one, one, -one, one, -one])
-    let width = d.groups * 8
-    for group in 0..d.groups {
+    let groups = d.groups
+    let width = groups * 8
+    let lines: [f32] = d.lines
+    let subbands = d.subbands.slice_mut(0, SUBBAND * width)
+    let overlap = d.overlap.slice_mut(0, SUBBAND * groups)
+    for group in 0..groups {
         let x: [simd<f32, 8>; 18] = [flip; 18]
         let base = group * 8 * SUBBAND
         for k in 0..18 {
             let at = base + k
             x[k] = std.simd.f32x8.from_array([
-                d.lines[at], d.lines[at + 18], d.lines[at + 36], d.lines[at + 54],
-                d.lines[at + 72], d.lines[at + 90], d.lines[at + 108], d.lines[at + 126],
+                lines[at], lines[at + 18], lines[at + 36], lines[at + 54],
+                lines[at + 72], lines[at + 90], lines[at + 108], lines[at + 126],
             ])
         }
         let y = imdct(x, g.block_type)
@@ -1008,16 +1013,16 @@ priv fn Mp3Decoder.inverse_mdct(mut d: Mp3Decoder, g: Granule, add: bool) {
             for i in 0..36 { y[i] = std.simd.f32x8.select(low, normal[i], y[i]) }
         }
         for i in 0..18 {
-            let at = i * d.groups + group
+            let at = i * groups + group
             let sign = if i % 2 == 1 { flip } else { std.simd.f32x8.splat(1.0) }
             if add {
-                let sum = std.simd.f32x8.fma(y[i], sign, std.simd.f32x8.load_slice(d.subbands, i * width + group * 8))
-                sum.store_slice(mut d.subbands, i * width + group * 8)
-                d.overlap[at] = d.overlap[at] + y[i + 18]
+                let sum = std.simd.f32x8.fma(y[i], sign, std.simd.f32x8.load_slice(subbands, i * width + group * 8))
+                sum.store_slice(mut subbands, i * width + group * 8)
+                overlap[at] = overlap[at] + y[i + 18]
             } else {
-                let sum = (y[i] + d.overlap[at]) * sign
-                sum.store_slice(mut d.subbands, i * width + group * 8)
-                d.overlap[at] = y[i + 18]
+                let sum = (y[i] + overlap[at]) * sign
+                sum.store_slice(mut subbands, i * width + group * 8)
+                overlap[at] = y[i + 18]
             }
         }
     }

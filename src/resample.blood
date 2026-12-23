@@ -55,6 +55,28 @@ fn append_slice<T: std.Copy>(mut v: Vec<T>, items: [T]) {
     v.items.copy_from_slice(v.len(), items, 0, items.len())
 }
 
+/// These work on whole slices so that the compiler checks the bounds once and vectorizes the rest, which it does
+/// not do for elements of a `Vec` in a struct.
+@inline
+fn clear(mut x: [f32]) { for i in 0..x.len() { x[i] = 0.0 } }
+
+@inline
+fn scale_by(mut x: [f32], factor: f32) { for i in 0..x.len() { x[i] = x[i] * factor } }
+
+@inline
+fn add_to(mut x: [f32], y: [f32]) {
+    let y = y[0..x.len()]
+    for i in 0..x.len() { x[i] = x[i] + y[i] }
+}
+
+/// `x = (x + y) / 2`
+@inline
+@overflow(wrap)
+fn average_with(mut x: [f32], y: [f32]) {
+    let y = y[0..x.len()]
+    for i in 0..x.len() { x[i] = (x[i] + y[i]) * 0.5 }
+}
+
 priv const BLOCK: u64 = 32768
 priv const PHASES_16: i64 = 256
 

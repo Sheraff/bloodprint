@@ -865,13 +865,11 @@ priv fn AacDecoder.decode_pair(mut d: AacDecoder, mut pos: u64, end: u64, for_au
         d.second.shape(needed, mut d.second_lines)
     }
     if alike {
-        if shaped || !shared { for i in 0..1024 { d.first_lines[i] = (d.first_lines[i] + d.second_lines[i]) * 0.5 } }
+        if shaped || !shared { average_with(mut d.first_lines.slice_mut(0, 1024), d.second_lines[0..1024]) }
         render(mut d.renderer, d.first, d.first_lines, d.frame)
     } else {
-        for i in 0..1024 {
-            d.first_lines[i] = d.first_lines[i] * 0.5
-            d.second_lines[i] = d.second_lines[i] * 0.5
-        }
+        scale_by(mut d.first_lines.slice_mut(0, 1024), 0.5)
+        scale_by(mut d.second_lines.slice_mut(0, 1024), 0.5)
         render(mut d.renderer, d.first, d.first_lines, d.frame)
         render(mut d.renderer, d.second, d.second_lines, d.frame)
     }
@@ -898,6 +896,10 @@ priv fn AacDecoder.combine(mut d: AacDecoder, mask: [bool; 128], needed: u64, av
             let pan = if negative { -d.second.scales[index] } else { d.second.scales[index] }
             for window in first_window..first_window + d.first.group_sizes[group] {
                 let at = window * 128 + from
+                if average && !panned {
+                    average_with(mut d.first_lines.slice_mut(at, at + width), d.second_lines[at..at + width])
+                    continue
+                }
                 for i in at..at + width {
                     let a = d.first_lines[i]
                     let b = if panned { a * pan } else { d.second_lines[i] }

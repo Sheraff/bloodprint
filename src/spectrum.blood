@@ -169,7 +169,7 @@ priv fn chroma_rows(
 ) -> [simd<f32, 8>; 12] {
     let last = samples.len() - size
     for start in starts { assert start <= last }
-    let window = if size == 4096 { HAMMING_4096 } else { HAMMING_2048 }
+    let window: [f32] = if size == 4096 { HAMMING_4096 } else { HAMMING_2048 }
     for i in 0..size {
         let x: [i32; 8] = [
             samples[starts[0] + i].to_i32(), samples[starts[1] + i].to_i32(),

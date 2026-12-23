@@ -55,8 +55,10 @@ fn DirectFilter.push(mut f: DirectFilter, subbands: [f32], width: u64, mut out: 
         f.len = DIRECT_TAPS
     }
     let at = f.len * DIRECT_BANDS
+    let recent = f.history.slice_mut(at, at + 18 * DIRECT_BANDS)
     for slot in 0..18 {
-        for band in 0..DIRECT_BANDS { f.history[at + slot * DIRECT_BANDS + band] = subbands[slot * width + band] }
+        let bands = subbands[slot * width..slot * width + DIRECT_BANDS]
+        for band in 0..DIRECT_BANDS { recent[slot * DIRECT_BANDS + band] = bands[band] }
     }
     let from = f.len + 1 - DIRECT_TAPS
     f.len += 18

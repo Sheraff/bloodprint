@@ -97,6 +97,8 @@ pub struct VorbisDecoder {
     /// Per channel, the residue and the floor.
     priv lines: [Vec<f32>; 2]
     priv curves: [Vec<f32>; 2]
+    /// Scratch space for `read_curve`: at most 31 partitions of 8 points, and the two ends.
+    priv heights: [i64; 250]
     priv classified: Vec<u8>
 }
 
@@ -171,6 +173,7 @@ pub fn VorbisDecoder.open(data: [u8]) -> Option<VorbisDecoder> {
         finished: false
         lines: [std.Vec.filled(long_size / 2 + 8, 0.0f32), std.Vec.filled(long_size / 2 + 8, 0.0f32)]
         curves: [std.Vec.filled(long_size / 2 + 8, 0.0f32), std.Vec.filled(long_size / 2 + 8, 0.0f32)]
+        heights: [0; 250]
         classified: []
     })
 }
@@ -607,15 +610,13 @@ priv fn mix_channels(mut lines: [Vec<f32>; 2], curves: [Vec<f32>; 2], channels: 
 priv fn VorbisDecoder.read_block(mut d: VorbisDecoder, mode: Mode, mut pos: u64, end: u64, size: u64, bins: u64) fails { Corrupt } {
     let silent: [bool; 2] = [true, true]
     for channel in 0..d.channels {
-        for i in 0..bins {
-            d.lines[channel][i] = 0.0
-            d.curves[channel][i] = 0.0
-        }
+        clear(mut d.lines[channel].slice_mut(0, bins))
+        clear(mut d.curves[channel].slice_mut(0, bins))
     }
     let mapping = d.setup.mappings[mode.mapping]
     for channel in 0..d.channels {
         let floor = d.setup.floors[mapping.floors[mapping.parts[channel]]]
-        silent[channel] = !read_curve(d.setup, floor, d.packet, mut pos, end, bins, mut d.curves[channel])?
+        silent[channel] = !read_curve(d.setup, floor, d.packet, mut pos, end, bins, mut d.heights, mut d.curves[channel])?
     }
     // A coupled channel is needed if its partner is.
     for (a, b) in mapping.coupled {
@@ -644,15 +645,14 @@ priv fn VorbisDecoder.read_block(mut d: VorbisDecoder, mode: Mode, mut pos: u64,
 
 /// Draw a floor into `curve[..bins]`. `false` if the channel is silent.
 priv fn read_curve(
-    s: VorbisSetup, f: Floor, data: [u8], mut pos: u64, end: u64, bins: u64, mut curve: Vec<f32>,
+    s: VorbisSetup, f: Floor, data: [u8], mut pos: u64, end: u64, bins: u64, mut heights: [i64; 250],
+    mut curve: Vec<f32>,
 ) -> bool fails { Corrupt } {
     if take_low(data, mut pos, 1) == 0 { return false }
     let ranges: [i64; 4] = [256, 128, 86, 64]
     let range = ranges[f.multiplier - 1]
     let width = bit_length((range - 1).to_u64())
     let count = f.points.len()
-    // At most 31 partitions of 8 points, and the two ends.
-    let heights: [i64; 250] = [0; 250]
     heights[0] = take_low(data, mut pos, width).to_i64()
     heights[1] = take_low(data, mut pos, width).to_i64()
     let at = 2u64

@@ -180,7 +180,7 @@ priv fn BlockRenderer.reach(mut r: BlockRenderer, start: u64, count: u64) -> (u6
 fn BlockRenderer.add_long(mut r: BlockRenderer, spectrum: [f32], start: u64, rise: u64, fall: u64) {
     if r.waiting == 8 { r.render_waiting() }
     let at = r.waiting * r.long_bins
-    for k in 0..r.long_bins { r.spectra[at + k] = spectrum[k] }
+    let _ = std.slice.copy_from(mut r.spectra.slice_mut(at, at + r.long_bins), spectrum[0..r.long_bins])
     r.jobs[r.waiting] = Job { start, rise, fall }
     r.waiting += 1
 }
@@ -226,24 +226,29 @@ priv fn BlockRenderer.render_waiting(mut r: BlockRenderer) {
     let bins = r.long_bins
     let points = r.slots.len()
     let zero = std.simd.f32x8.splat(0.0)
+    let z = r.points.slice_mut(0, 2 * points)
+    let spectra: [f32] = r.spectra
+    let before: [f32] = r.before
     for k in 0..bins {
         let x = std.simd.f32x8.from_array([
-            r.spectra[k], r.spectra[bins + k], r.spectra[2 * bins + k], r.spectra[3 * bins + k],
-            r.spectra[4 * bins + k], r.spectra[5 * bins + k], r.spectra[6 * bins + k], r.spectra[7 * bins + k],
+            spectra[k], spectra[bins + k], spectra[2 * bins + k], spectra[3 * bins + k],
+            spectra[4 * bins + k], spectra[5 * bins + k], spectra[6 * bins + k], spectra[7 * bins + k],
         ])
         // The DFT at hand is the forward one; conjugating its input and output inverts it.
-        r.points[2 * k] = x * std.simd.f32x8.splat(r.before[2 * k])
-        r.points[2 * k + 1] = x * std.simd.f32x8.splat(-r.before[2 * k + 1])
+        z[2 * k] = x * std.simd.f32x8.splat(before[2 * k])
+        z[2 * k + 1] = x * std.simd.f32x8.splat(-before[2 * k + 1])
     }
-    for i in 2 * bins..2 * points { r.points[i] = zero }
-    transform(mut r.points, points)
+    for i in 2 * bins..2 * points { z[i] = zero }
+    transform(mut z, points)
+    let after: [f32] = r.after
+    let slots: [u32] = r.slots
+    let audio = r.audio.slice_mut(0, points * 8)
     for m in 0..points {
-        let slot = r.slots[m].to_u64() * 2
+        let slot = slots[m].to_u64() * 2
         let y = std.simd.f32x8.fma(
-            r.points[slot], std.simd.f32x8.splat(r.after[2 * m]),
-            r.points[slot + 1] * std.simd.f32x8.splat(r.after[2 * m + 1]),
+            z[slot], std.simd.f32x8.splat(after[2 * m]), z[slot + 1] * std.simd.f32x8.splat(after[2 * m + 1]),
         )
-        y.store_slice(mut r.audio, m * 8)
+        y.store_slice(mut audio, m * 8)
     }
     for lane in 0..r.waiting {
         let job = r.jobs[lane]
