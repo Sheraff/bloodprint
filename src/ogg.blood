@@ -1,6 +1,10 @@
 /// The Ogg container (RFC 3533): packets spread over pages.
 namespace bloodprint
 
+/// No honest file is longer, in samples or other units of its header. Below this, converting to milliseconds cannot
+/// overflow.
+const LONGEST: u64 = 1u64 << 40
+
 struct OggReader {
     /// The stream to follow; pages of others are skipped.
     serial: u32

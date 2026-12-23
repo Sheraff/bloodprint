@@ -114,9 +114,12 @@ priv fn open_track(data: [u8], movie: Range, movie_scale: u64, track: Range) -> 
         let each = std.bytes.load_u32_be(data, at + 4).to_u64()
         if i == 0 { packet_time = each }
         total_time += packets * each
+        if total_time > LONGEST { return .None }
     }
     if packet_time == 0 || count == 0 { return .None }
     if total_time > 0 { duration = total_time }
+    // The scale of audio is its rate.
+    if duration > LONGEST || !plausible_rate(scale) { return .None }
 
     let skip = 0u64
     let packets = count
@@ -156,7 +159,7 @@ priv fn read_edit(data: [u8], r: Range) -> Option<(u64, u64)> {
         }
         // A start of -1 is a pause before the audio.
         if start < 0 { continue }
-        if found is .Some(_) || length > 1u64 << 40 || start > 1i64 << 40 { return .None }
+        if found is .Some(_) || length > LONGEST || start > LONGEST.to_i64() { return .None }
         found = .Some((start.to_u64(), length))
     }
     found

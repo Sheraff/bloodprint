@@ -229,6 +229,15 @@ priv fn Session.finish(mut s: Session, o: Options) needs { std.sys.Stdio } fails
     }
 }
 
+/// Finish, reporting that decoding failed because of `problem`, if any. There may still be a result, but only
+/// `-ignore-errors` makes that a success.
+priv fn Session.finish_after(mut s: Session, o: Options, problem: Option<str>)
+needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    if problem is .Some(reason) { std.sys.Stdio.eprintln("ERROR: Error decoding the audio source ($reason)") }
+    s.finish(o)?
+    if problem is .Some(_) && !o.ignore_errors { fail Stop { text: "", code: 3 } }
+}
+
 /// Print the current chunk and return its duration in seconds.
 priv fn Session.report(s: Session, o: Options) -> f64 needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
     let seconds = (s.filled.to_f64() - s.extra.to_f64()) / SAMPLE_RATE.to_f64() + s.overlap
@@ -280,36 +289,43 @@ trait Source {
     fn source_rate(d: Self) -> u64
     fn source_ms(d: Self) -> Option<u64>
     fn pull(mut d: Self, data: [u8], mut out: Vec<f32>) -> bool
+    /// Whether audio was missing or could not be decoded so far.
+    fn is_faulty(d: Self) -> bool
 }
 
 priv impl Source for Mp3Decoder {
     fn source_rate(d: Mp3Decoder) -> u64 { d.sample_rate() }
     fn source_ms(d: Mp3Decoder) -> Option<u64> { d.duration_ms() }
     fn pull(mut d: Mp3Decoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+    fn is_faulty(d: Mp3Decoder) -> bool { d.is_damaged() }
 }
 
 priv impl Source for FlacDecoder {
     fn source_rate(d: FlacDecoder) -> u64 { d.sample_rate() }
     fn source_ms(d: FlacDecoder) -> Option<u64> { d.duration_ms() }
     fn pull(mut d: FlacDecoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+    fn is_faulty(d: FlacDecoder) -> bool { d.is_damaged() }
 }
 
 priv impl Source for AacDecoder {
     fn source_rate(d: AacDecoder) -> u64 { d.sample_rate() }
     fn source_ms(d: AacDecoder) -> Option<u64> { d.duration_ms() }
     fn pull(mut d: AacDecoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+    fn is_faulty(d: AacDecoder) -> bool { d.is_damaged() }
 }
 
 priv impl Source for VorbisDecoder {
     fn source_rate(d: VorbisDecoder) -> u64 { d.sample_rate() }
     fn source_ms(d: VorbisDecoder) -> Option<u64> { d.duration_ms() }
     fn pull(mut d: VorbisDecoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+    fn is_faulty(d: VorbisDecoder) -> bool { d.is_damaged() }
 }
 
 priv impl Source for PcmDecoder {
     fn source_rate(d: PcmDecoder) -> u64 { d.sample_rate() }
     fn source_ms(d: PcmDecoder) -> Option<u64> { d.duration_ms() }
     fn pull(mut d: PcmDecoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+    fn is_faulty(d: PcmDecoder) -> bool { d.is_damaged() }
 }
 
 /// Decode, resample and fingerprint all of `data`.
@@ -318,14 +334,17 @@ priv fn run<D: Source>(mut d: D, data: [u8], o: Options) needs { std.sys.Stdio, 
     session.duration = (d.source_ms() ?? 0).to_f64() / 1000.0
     let resampler = Downsampler.new(d.source_rate(), SAMPLE_RATE)
     let samples: Vec<i16> = []
+    let faulty = false
     loop {
         let more = d.pull(data, mut resampler.input)
         if more { resampler.resample(mut samples) } else { resampler.finish(mut samples) }
         let wanted = session.feed(o, samples)?
         samples.clear()
+        // What is wrong after `-length` does not matter.
+        if wanted { faulty = d.is_faulty() }
         if !more || !wanted { break }
     }
-    session.finish(o)?
+    session.finish_after(o, if faulty { .Some("the file is damaged or incomplete") } else { .None })?
 }
 
 /// Fingerprint `data` if a native decoder understands it.
@@ -377,7 +396,12 @@ priv fn run_ffmpeg(path: str, o: Options) needs { std.sys.Process, std.sys.Stdio
     let session = Session.new(o)?
     let samples: Vec<i16> = []
     let any = false
-    while stream.next(mut samples)? {
+    let ended = false
+    loop {
+        if !stream.next(mut samples)? {
+            ended = true
+            break
+        }
         if !any { session.duration = (stream.duration_ms() ?? 0).to_f64() / 1000.0 }
         any = true
         let wanted = session.feed(o, samples)?
@@ -385,7 +409,7 @@ priv fn run_ffmpeg(path: str, o: Options) needs { std.sys.Process, std.sys.Stdio
         if !wanted { break }
     }
     if !any { fail usage_error("Could not open the input file (${stream.complaint()})") }
-    session.finish(o)?
+    session.finish_after(o, if ended { stream.failure()? } else { .None })?
 }
 
 /// Let the original `fpcalc` at `program` print the result for `path`.

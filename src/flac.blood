@@ -31,6 +31,9 @@ pub struct FlacDecoder {
     priv at: u64
     /// The sequence number the next frame should have.
     priv expected: Option<u64>
+    /// Samples decoded so far.
+    priv found: u64
+    priv damaged: bool
     priv left: Vec<i32>
     priv right: Vec<i32>
 }
@@ -54,7 +57,7 @@ pub fn FlacDecoder.open(data: [u8]) -> Option<FlacDecoder> {
         at += 4 + (header & 0xff_ffff).to_u64()
         if (header >> 31) == 1 { break }
     }
-    .Some(FlacDecoder { rate, channels, bits, total, at, expected: .None, left: [], right: [] })
+    .Some(FlacDecoder { rate, channels, bits, total, at, expected: .None, found: 0, damaged: false, left: [], right: [] })
 }
 
 pub fn FlacDecoder.sample_rate(d: FlacDecoder) -> u64 { d.rate }
@@ -63,18 +66,27 @@ pub fn FlacDecoder.duration_ms(d: FlacDecoder) -> Option<u64> {
     if d.total == 0 { .None } else { .Some(d.total * 1000 / d.rate) }
 }
 
+/// Whether any audio so far was missing or could not be decoded.
+pub fn FlacDecoder.is_damaged(d: FlacDecoder) -> bool { d.damaged }
+
 /// Append the next frame's audio to `out`; `false` at the end.
 pub fn FlacDecoder.next(mut d: FlacDecoder, data: [u8], mut out: Vec<f32>) -> bool {
     loop {
-        let .Some(at) = d.find_frame(data, d.at) else { return false }
+        let .Some(at) = d.find_frame(data, d.at) else {
+            if d.found < d.total { d.damaged = true }
+            return false
+        }
         let .Some(f) = d.parse_header(data, at) else { return false }
+        if d.expected is .Some(want) { if f.number != want { d.damaged = true } }
         d.expected = .Some(if f.variable { f.number + f.block } else { f.number + 1 })
         let decoded = try d.decode_frame(data, f)
         if decoded is .Ok(end) {
             d.at = end
+            d.found += f.block
             d.mix(f, mut out)
             return true
         }
+        d.damaged = true
         d.at = at + 1
         d.expected = .None
     }
@@ -274,6 +286,10 @@ priv fn read_subframe(data: [u8], mut pos: u64, n: u64, depth: u64, mut out: Vec
     } else {
         fail Corrupt {}
     }
+    // Frames end with a checksum, but that would take as long as decoding. Damage makes predictions run away instead.
+    let spread = 0i32
+    for i in 0..n { spread = spread | (samples[i] ^ (samples[i] >> 31)) }
+    if (spread.to_u32() >> (bits - 1).to_u32()) != 0 { fail Corrupt {} }
     if wasted > 0 { for i in 0..n { samples[i] = samples[i] << wasted.to_i32() } }
 }
 

@@ -234,6 +234,9 @@ pub struct Mp3Decoder {
     priv produced: u64
     priv last: u64
     priv duration_ms: u64
+    /// Something that is not a tag follows the last frame. That matters if there is another frame after it.
+    priv astray: bool
+    priv damaged: bool
     /// Whether `filter` replaces the filter bank and the resampler.
     priv direct: bool
     priv filter: DirectFilter
@@ -303,6 +306,8 @@ pub fn Mp3Decoder.open(data: [u8]) -> Option<Mp3Decoder> {
         direct
         filter: if direct { DirectFilter.new(info.skip % 4) } else { DirectFilter { weights: [], history: [], len: 0, blank: [] } }
         duration_ms
+        astray: false
+        damaged: false
         bands
         groups
         main: std.Vec.filled(8192, 0u8)
@@ -409,6 +414,15 @@ priv fn estimate_duration(data: [u8], from: u64, first: FrameHeader) -> u64 {
     if constant { (end - from) * 8000 / first.bitrate } else { frames * first.samples() * 1000 / first.rate }
 }
 
+/// Whether any audio so far was missing or could not be decoded.
+pub fn Mp3Decoder.is_damaged(d: Mp3Decoder) -> bool { d.damaged }
+
+/// The size of the ID3 tag at `at`, or zero.
+priv fn tag_size(data: [u8], at: u64) -> u64 {
+    if at + 128 <= data.len() && data[at] == 'T' && data[at + 1] == 'A' && data[at + 2] == 'G' { return 128 }
+    id3v2_size(data[at..data.len()])
+}
+
 /// Append the next frame's audio to `out`; `false` at the end.
 pub fn Mp3Decoder.next(mut d: Mp3Decoder, data: [u8], mut out: Vec<f32>) -> bool {
     loop {
@@ -417,16 +431,22 @@ pub fn Mp3Decoder.next(mut d: Mp3Decoder, data: [u8], mut out: Vec<f32>) -> bool
         let h = match frame_header(data, d.at) {
             .Some(h) if h.agrees(d.first) => h,
             _ => {
-                // Junk between frames, or a tag.
-                d.at += 1
+                // Between frames of an intact file there may only be padding, or tags if it was joined from several.
+                let tag = tag_size(data, d.at)
+                if tag == 0 && data[d.at] != 0 { d.astray = true }
+                d.at += std.num.max(tag, 1)
                 continue
             },
         }
+        if d.astray { d.damaged = true }
+        d.astray = false
         let frame = data[d.at..std.num.min(d.at + h.size, d.end)]
         d.at += h.size
         let from = out.len()
         if !d.decode_frame(frame, h, mut out) {
             out.truncate(from)
+            // The last frame of a file is often cut short, which says nothing about the rest.
+            if d.at < d.end { d.damaged = true }
             continue
         }
         d.trim(from, mut out)

@@ -18,13 +18,16 @@ pub struct InputHints {
 /// A running `ffmpeg` that writes mono 16-bit audio at `SAMPLE_RATE`.
 pub linear struct FfmpegStream {
     priv child: std.sys.IoChild
+    /// What FFmpeg was told to read.
+    priv url: str
     priv buffer: std.bytes.Bytes
     priv log: std.bytes.Bytes
 }
 
 /// Decode `path`, or standard input for `-`.
 pub fn FfmpegStream.open(path: str, hints: InputHints) -> FfmpegStream needs { std.sys.Process } fails { std.sys.IoError } {
-    let args: Vec<str> = ["-hide_banner", "-nostats", "-v", "info"]
+    // By default FFmpeg only fails if most of the input cannot be decoded.
+    let args: Vec<str> = ["-hide_banner", "-nostats", "-v", "info", "-max_error_rate", "0"]
     if hints.format.len() > 0 {
         args.push("-f")
         args.push(hints.format.clone())
@@ -39,14 +42,15 @@ pub fn FfmpegStream.open(path: str, hints: InputHints) -> FfmpegStream needs { s
     }
     args.push("-i")
     // The prefix keeps names with a colon from being read as protocols; real URLs are left alone.
-    args.push(if path == "-" { "pipe:0" } else if path.contains("://") { path.clone() } else { "file:$path" })
+    let url = if path == "-" { "pipe:0" } else if path.contains("://") { path.clone() } else { "file:$path" }
+    args.push(url.clone())
     for arg in ["-vn", "-sn", "-dn", "-af", RESAMPLE, "-f", "s16le", "pipe:1"] { args.push(arg.clone()) }
     let command = std.sys.command("ffmpeg")
     command.args = args
     let options = std.sys.SpawnOptions.piped()
     options.stdin = if path == "-" { .Inherit } else { .Null }
     let child = std.sys.spawn_io(command, options)?
-    FfmpegStream { child, buffer: std.bytes.Bytes.new(), log: std.bytes.Bytes.new() }
+    FfmpegStream { child, url, buffer: std.bytes.Bytes.new(), log: std.bytes.Bytes.new() }
 }
 
 /// Append audio to `out` as it arrives; `false` once there is no more.
@@ -72,7 +76,7 @@ priv fn FfmpegStream.messages(mut s: FfmpegStream) -> str {
 }
 
 /// The duration of the input, in the hundredths of a second that FFmpeg prints. Call it after `next`.
-pub fn FfmpegStream.duration_ms(mut s: FfmpegStream) -> Option<u64> { parse_duration(s.messages()) }
+pub fn FfmpegStream.duration_ms(mut s: FfmpegStream) -> Option<u64> { parse_duration(s.messages(), s.url) }
 
 /// The last thing FFmpeg said, which is the reason if it failed.
 pub fn FfmpegStream.complaint(mut s: FfmpegStream) -> str {
@@ -81,16 +85,55 @@ pub fn FfmpegStream.complaint(mut s: FfmpegStream) -> str {
     last
 }
 
+/// Once `next` has returned `false`: why FFmpeg failed, or `None` if it decoded everything.
+pub fn FfmpegStream.failure(mut s: FfmpegStream) -> Option<str> fails { std.sys.IoError } {
+    let exit = loop {
+        // It cannot exit while nobody reads what it says.
+        let _ = s.messages()
+        if s.child.wait_within(20_000_000)? is .Some(exit) { break exit }
+    }
+    let first_reason = find_reason(s.messages(), s.url)
+    if first_reason is .Some(reason) { return .Some(reason) }
+    if exit is .Code { code: 0 } { .None } else { .Some(s.complaint()) }
+}
+
+/// The first error in FFmpeg's log that ends or interrupts the audio. Others are of no consequence, and it does not
+/// count errors in reading the file as a failure itself.
+priv fn find_reason(log: str, url: str) -> Option<str> {
+    for line in log.lines() {
+        // FFmpeg 6.1 and newer say which part of it speaks, older ones do not. Tags are always indented.
+        let phrases: [str; 3] = if line.starts_with("[") {
+            ["Error during demuxing: ", "Decoding error: ", "Error submitting packet to decoder: "]
+        } else if line.starts_with("Error while decoding stream #") {
+            [": ", "", ""]
+        } else if line.starts_with("$url: ") {
+            ["$url: ", "", ""]
+        } else {
+            continue
+        }
+        for phrase in phrases {
+            if phrase.is_empty() { continue }
+            let at = std.bytes.find(line, 0, line.len(), phrase)
+            if at < line.len() { return .Some(line[at + phrase.len()..line.len()].clone()) }
+        }
+    }
+    .None
+}
+
 pub fn FfmpegStream.close(move s: FfmpegStream) needs { std.sys.Process } {
     let FfmpegStream { child, .. } = move s
     child.abort()
 }
 
-/// Read `Duration: 01:02:03.45` from FFmpeg's description of its input.
-priv fn parse_duration(log: str) -> Option<u64> {
+/// Read `  Duration: 01:02:03.45` from FFmpeg's description of `url`. File names and tags can contain anything, so skip
+/// the name, and only accept a line that starts like this: FFmpeg indents the lines of tags further.
+priv fn parse_duration(log: str, url: str) -> Option<u64> {
     let text: [u8] = log
-    let label = "Duration: "
-    let at = std.bytes.find(text, 0, text.len(), label) + label.len()
+    let name = "from '$url':"
+    let named = std.bytes.find(text, 0, text.len(), name)
+    let from = if named < text.len() { named + name.len() } else { 0 }
+    let label = "\n  Duration: "
+    let at = std.bytes.find(text, from, text.len(), label) + label.len()
     if at + 11 > text.len() { return .None }
     let total = 0u64
     let weights: [u64; 11] = [36_000_000, 3_600_000, 0, 600_000, 60_000, 0, 10_000, 1_000, 0, 100, 10]

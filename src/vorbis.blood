@@ -157,6 +157,7 @@ pub fn VorbisDecoder.open(data: [u8]) -> Option<VorbisDecoder> {
     renderer.add_slope(vorbis_slope(short_size / 2))
     // Files that go on with another stream are several songs in a row.
     let .Some((samples, marked)) = ogg_length(data, serial) else { return .None }
+    if samples > LONGEST { return .None }
     let step = renderer.step
     .Some(VorbisDecoder {
         reader, rate, channels, short_size, long_size
@@ -469,6 +470,9 @@ priv fn read_mapping(data: [u8], mut pos: u64, channels: u64, floors: u64, resid
     }
     m
 }
+
+/// Always `false`: like `fpcalc`, this takes what is left of a damaged stream for the whole.
+pub fn VorbisDecoder.is_damaged(_: VorbisDecoder) -> bool { false }
 
 /// Append more audio to `out`; `false` at the end.
 pub fn VorbisDecoder.next(mut d: VorbisDecoder, data: [u8], mut out: Vec<f32>) -> bool {

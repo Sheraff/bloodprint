@@ -264,6 +264,168 @@ test "Ogg files with several songs or a missing end" {
     }
 }
 
+/// Run the native decoder for `data`, returning the exit code.
+priv fn exit_code(data: [u8], arguments: str) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let options = parse_options(words("$arguments x")) catch { _ => { return 99 } }
+    let native = run_native(data, options) catch {
+        Stop { code, .. } => { return code },
+        _ => { return 98 },
+    }
+    if native { 0 } else { 97 }
+}
+
+test "damage is reported like fpcalc reports it" {
+    provide { std.sys.Host } {
+        for name in ["test_left_side.flac", "test_mid_side.flac", "test_aac.aac", "test_he_aac.m4a", "test_joint_stereo.mp3", "test.mp3"] {
+            let data = load(name)?
+            assert !damaged(data)
+            let hole = data.clone()
+            for i in data.len() / 2..data.len() / 2 + 3000 { hole[i] = 0 }
+            assert damaged(hole)
+            // MP3 has no way to tell that the end is missing.
+            if !name.ends_with(".mp3") { assert damaged(data[0..data.len() * 9 / 10]) }
+        }
+        let song = load("test.mp3")?
+        provide { std.sys.Stdio.Capture } {
+            assert exit_code(song, "") == 0
+            for i in 70000..73000 { song[i] = 0 }
+            assert exit_code(song, "") == 3
+            assert exit_code(song, "-ignore-errors") == 0
+            // Damage after the part that counts does not matter.
+            assert exit_code(song, "-length 3") == 0
+        }
+    }
+}
+
+priv fn ffmpeg_exit_code(path: str, ignore_errors: bool) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    run_ffmpeg(path, Options { ignore_errors }) catch {
+        Stop { code, .. } => { return code },
+        _ => { return 98 },
+    }
+    0
+}
+
+test "failures of FFmpeg are reported, whatever the file is called" {
+    provide { std.sys.Host } {
+        if std.sys.which("ffmpeg", .BinaryOnly) is .None { return }
+        // Five seconds of three channels, which are not decoded natively.
+        let size = 5u64 * 11025 * 6
+        let data: Vec<u8> = []
+        data.append_copy(std.bytes.of_str("RIFF"))
+        std.buf.push_le(mut data.items, size + 36, 4)
+        data.append_copy(std.bytes.of_str("WAVEfmt "))
+        for (value, width) in [(16u64, 4u64), (1, 2), (3, 2), (11025, 4), (11025 * 6, 4), (6, 2), (16, 2)] {
+            std.buf.push_le(mut data.items, value, width)
+        }
+        data.append_copy(std.bytes.of_str("data"))
+        std.buf.push_le(mut data.items, size, 4)
+        for i in 0..size / 2 { std.buf.push_le(mut data.items, (i * i * 7919) >> 3 & 0x3fff, 2) }
+        provide { std.sys.Stdio.Capture } { assert exit_code(data, "") == 97 }
+        let folder = std.r#test.TempDir.new()?
+        defer folder.close_quiet()
+        let path = folder.join("Duration: 01:02:03.45.wav")?
+        std.sys.Fs.write(path, data)?
+        provide { std.sys.Stdio.Capture } {
+            assert ffmpeg_exit_code(path, false) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.starts_with("DURATION=5\n")
+        }
+        std.sys.Fs.write(path, data[0..data.len() - 6001].to_vec())?
+        provide { std.sys.Stdio.Capture } {
+            assert ffmpeg_exit_code(path, false) == 3
+            assert ffmpeg_exit_code(path, true) == 0
+        }
+    }
+}
+
+priv fn damaged(data: [u8]) -> bool {
+    if FlacDecoder.open(data) is .Some(o) {
+        let d = move o
+        let _ = decode_all(mut d, data)
+        return d.is_damaged()
+    }
+    if AacDecoder.open(data) is .Some(o) {
+        let d = move o
+        let _ = decode_all(mut d, data)
+        return d.is_damaged()
+    }
+    let .Some(o) = Mp3Decoder.open(data) else { return true }
+    let d = move o
+    let _ = decode_all(mut d, data)
+    d.is_damaged()
+}
+
+test "tags and padding between songs are not damage" {
+    provide { std.sys.Host } {
+        let song = load("test_joint_stereo.mp3")?
+        let joined = song.clone()
+        joined.append_copy(std.bytes.of_str("TAG"))
+        joined.append_copy(std.Vec.filled(125 + 300, 0u8))
+        joined.append_copy(std.bytes.of_str("ID3"))
+        joined.append_copy([3u8, 0, 0, 0, 0, 0, 100])
+        joined.append_copy(std.Vec.filled(100, 0x61u8))
+        joined.append_copy(song)
+        assert !damaged(joined)
+    }
+}
+
+test "WAV data that stops within a sample is damaged" {
+    let whole = PcmDecoder.raw_s16(std.Vec.filled(400, 0u8), 44100, 2)
+    let cut = PcmDecoder.raw_s16(std.Vec.filled(401, 0u8), 44100, 2)
+    let out: Vec<f32> = []
+    while whole.next(std.Vec.filled(400, 0u8), mut out) {}
+    while cut.next(std.Vec.filled(401, 0u8), mut out) {}
+    assert !whole.is_damaged() && cut.is_damaged()
+}
+
+test "FFmpeg's log is not confused by names and tags" {
+    let url = "file:Duration: 01:02:03.45.opus"
+    let log = """
+        Input #0, ogg, from 'file:Duration: 01:02:03.45.opus':
+          Metadata:
+            title           : Duration: 09:09:09.09
+                            : Error during demuxing: a song
+          Duration: 00:00:10.01, start: 0.000000, bitrate: 121 kb/s
+          Stream #0:0: Audio: opus, 48000 Hz, stereo, fltp
+        """
+    assert parse_duration(log, url) == .Some(10_010)
+    assert find_reason(log, url) is .None
+    // The name may be cut short in the log, or contain line breaks.
+    assert parse_duration(log, "file:other") == .Some(10_010)
+    let broken = "file:x\n  Duration: 01:02:03.45.opus"
+    assert parse_duration("Input #0, ogg, from '$broken':\n  Duration: 00:00:10.01, start", broken) == .Some(10_010)
+}
+
+test "FFmpeg's errors are recognized" {
+    for (line, reason) in [
+        ("[in#0/wv @ 0x55] Error during demuxing: Input/output error", "Input/output error"),
+        ("[aist#0:0/tta @ 0x55] [dec:tta @ 0x56] Decoding error: Invalid data", "Invalid data"),
+        ("[aist#0:0/alac @ 0x55] [dec:alac @ 0x56] Error submitting packet to decoder: Invalid data", "Invalid data"),
+        ("Error while decoding stream #0:0: Invalid data", "Invalid data"),
+        ("file:a.wv: Input/output error", "Input/output error"),
+    ] {
+        assert find_reason("Input #0, wv, from 'file:a.wv':\n$line\nConversion failed!\n", "file:a.wv") == .Some(reason.clone())
+    }
+    // `fpcalc` gets through this one.
+    assert find_reason("[ogg @ 0x55] CRC mismatch!\n", "file:a.opus") is .None
+}
+
+test "absurd lengths in headers do not overflow" {
+    provide { std.sys.Host } {
+        let song = load("test_vorbis.ogg")?
+        for at in 0..song.len() - 14 {
+            if song[at..at + 4] == b"OggS" { for i in 6..13 { song[at + i] = 0xff } }
+        }
+        assert VorbisDecoder.open(song) is .None
+        let film = load("test_aac.m4a")?
+        for name in ["mdhd", "stts", "elst"] {
+            let broken = film.clone()
+            let at = std.bytes.find(broken, 0, broken.len(), name)
+            for i in at + 12..at + 24 { broken[i] = 0xff }
+            let _ = decode_aac(broken)
+        }
+    }
+}
+
 test "corrupt input neither traps nor hangs" (seed: u64) {
     provide { std.sys.Host } {
         for name in ["test.mp3", "test_joint_stereo.mp3", "test_mid_side.flac", "test_left_side.flac", "test_aac.m4a", "test_aac.aac",

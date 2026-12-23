@@ -35,6 +35,23 @@ test "a shared stretch is found where it is" {
     assert found[0].items >= 185 && found[0].items <= 215
 }
 
+test "matches on both sides of a difference stay apart" {
+    let a = noise(99, 200)
+    let b = noise(99, 200)
+    a.append_copy(noise(5, 200))
+    b.append_copy(noise(6, 200))
+    let end = noise(77, 200)
+    a.append_copy(end)
+    b.append_copy(end)
+    let found = find_matches(a, b)
+    assert found.len() == 2
+    for (segment, start) in [(found[0], 0u64), (found[1], 400)] {
+        assert segment.first == segment.second
+        assert segment.first + 15 >= start && segment.first <= start + 15
+        assert segment.items >= 185 && segment.items <= 215
+    }
+}
+
 test "unrelated and empty fingerprints do not match" {
     assert find_matches(noise(1, 200), noise(2, 200)).len() == 0
     assert find_matches([], []).len() == 0

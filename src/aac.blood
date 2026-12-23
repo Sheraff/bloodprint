@@ -80,6 +80,9 @@ pub struct AacDecoder {
     priv late: u64
     priv frame: u64
     priv finished: bool
+    /// The last frame is not followed by another. That matters if one comes later.
+    priv astray: bool
+    priv damaged: bool
     /// The current packet, with padding.
     priv packet: Vec<u8>
     priv padding: Vec<u8>
@@ -222,6 +225,8 @@ priv fn AacDecoder.new(
         renderer
         frame: 0
         finished: false
+        astray: false
+        damaged: false
         packet: []
         padding: std.Vec.zeroed_u8(1024)
         first: AacChannel.new()
@@ -268,7 +273,11 @@ pub fn AacDecoder.duration_ms(d: AacDecoder) -> Option<u64> { .Some(d.duration_m
 priv fn AacDecoder.load_packet(mut d: AacDecoder, data: [u8]) -> bool {
     let range = Range { from: 0, to: 0 }
     if d.packets is .Mp4 {
-        let .Some(next) = d.track.next(data) else { return false }
+        let .Some(next) = d.track.next(data) else {
+            // The tables promise more than the file has.
+            if d.track.packet < d.track.packets { d.damaged = true }
+            return false
+        }
         range = next
     } else {
         loop {
@@ -276,11 +285,15 @@ priv fn AacDecoder.load_packet(mut d: AacDecoder, data: [u8]) -> bool {
             if adts_header(data, d.at) is .Some(h) {
                 if h.rate_index == d.rate_index && h.channels == d.channels {
                     range = Range { from: d.at + h.header, to: std.num.min(d.at + h.size, data.len()) }
+                    if d.astray || d.at + h.size > data.len() { d.damaged = true }
+                    d.astray = false
                     d.at += h.size
                     break
                 }
             }
-            d.at += 1
+            let tag = tag_size(data, d.at)
+            if tag == 0 { d.astray = true }
+            d.at += std.num.max(tag, 1)
         }
     }
     let size = std.num.min(range.to - range.from, 1 << 16)
@@ -303,7 +316,7 @@ pub fn AacDecoder.next(mut d: AacDecoder, data: [u8], mut out: Vec<f32>) -> bool
         }
         if d.load_packet(data) {
             // A damaged packet is silent.
-            let _ = try d.decode_packet(true)
+            if (try d.decode_packet(true)) is .Err(_) { d.damaged = true }
             d.frame += 1
             d.renderer.advance(d.frame * 1024, mut out)
         } else {
@@ -320,12 +333,17 @@ pub fn AacDecoder.next(mut d: AacDecoder, data: [u8], mut out: Vec<f32>) -> bool
     true
 }
 
+/// Whether any audio so far was missing or could not be decoded.
+pub fn AacDecoder.is_damaged(d: AacDecoder) -> bool { d.damaged }
+
 /// Read the first packet, and rewind. `None` if it is not what the stream claimed to be.
 priv fn AacDecoder.inspect(mut d: AacDecoder, data: [u8]) -> Option<PacketContent> {
     let at = d.at
     let found: Option<PacketContent> = .None
     if d.load_packet(data) { found = (try d.decode_packet(false)).ok() }
     d.at = at
+    d.astray = false
+    d.damaged = false
     d.track.packet = 0
     d.track.chunk = 0
     d.track.run = 0

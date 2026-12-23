@@ -71,7 +71,7 @@ Chromaprint's own matcher accepts items that differ in up to 10 of 32 bits.
 `blood test` covers 86 of the 111 unit tests in Chromaprint's repository, with upstream's expected values. The other 25
 test code that has no counterpart here (helpers of the standard library, null pointers, configurable filters that
 nothing configures, and chroma interpolation and resampling, which no algorithm uses). Further tests check the
-decoders, the command line, and that corrupt files do no harm. One needs `ffmpeg` and is skipped without it.
+decoders, the command line, and that damage is reported and does no harm. Two need `ffmpeg` and pass without testing anything if it is missing.
 
 ## Differences from fpcalc
 
@@ -80,7 +80,10 @@ decoders, the command line, and that corrupt files do no harm. One needs `ffmpeg
   `FPCALC_FALLBACK` holds its path, or else `ffmpeg` from `PATH`. That includes Opus, ALAC, WMA and surround sound, and
   the rare kinds of files that the native decoders decline: HE-AAC v2 and mono HE-AAC, AAC Main and xHE-AAC, fragmented
   MP4, several songs joined into one Ogg file, and Vorbis from before 2002 (floor type 0).
-- Damaged MP3 and FLAC frames are skipped. `fpcalc` stops at the first one with an error.
+- Damaged frames are skipped, and the fingerprint covers the whole file. `fpcalc` stops at the first one. Both then
+  print an error and exit with 3, or with 0 if `-ignore-errors` is given. Damage that only touches parts of the audio
+  that fingerprints ignore can go unnoticed, and what follows the end of an intact FLAC or MP3 file (tags, padding) is
+  not an error here.
 - The durations of raw AAC files, and of VBR MP3s without a Xing header, are counted, not estimated.
 - `-version` reports 1.6.2, the version it is compatible with, followed by its own.
 
@@ -109,7 +112,8 @@ f.finish()
 let text = bloodprint.base64_encode(f.compressed()?)
 ```
 
-`find_matches` locates what two fingerprints have in common, `hash` condenses one into 32 bits, and `compress`
+`find_matches` locates what two fingerprints have in common (unlike upstream's matcher, it does not join matches across a
+stretch that differs), `hash` condenses one into 32 bits, and `compress`
 and `decompress` convert between items and the compact encoding. Chromaprint's C API is not provided.
 
 [LGPL 2.1 or later](LICENSE.md), like Chromaprint.

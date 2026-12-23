@@ -64,8 +64,10 @@ pub fn find_matches(first: [u32], second: [u32]) -> Vec<Segment> {
         if score < MATCH_THRESHOLD {
             let next = Segment { first: from + begin, second: to + begin, items, score }
             let last = segments.len()
-            // Neighbours of like quality are one segment.
-            if last > 0 && (segments[last - 1].score - score).abs() < 0.7 {
+            // Neighbours of like quality are one segment. Upstream only asserts that they touch, which release
+            // builds do not check, and so joins matches across what does not match between them.
+            if last > 0 && segments[last - 1].first + segments[last - 1].items == next.first
+                && (segments[last - 1].score - score).abs() < 0.7 {
                 segments[last - 1] = join(segments[last - 1], next)
             } else {
                 segments.push(next)

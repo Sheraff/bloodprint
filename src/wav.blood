@@ -12,6 +12,8 @@ pub struct PcmDecoder {
     priv channels: u64
     priv at: u64
     priv end: u64
+    /// The data stops within a sample.
+    priv partial: bool
 }
 
 /// `.None` if `data` is not a WAV file this decoder understands; FFmpeg knows more variants.
@@ -41,7 +43,7 @@ pub fn PcmDecoder.open_wav(data: [u8]) -> Option<PcmDecoder> {
             }
             let width = encoding.width()
             if channels == 0 || channels > 2 || !plausible_rate(rate) || align != width * channels { return .None }
-            format = .Some(PcmDecoder { encoding, width, rate, channels, at: 0, end: 0 })
+            format = .Some(PcmDecoder { encoding, width, rate, channels, at: 0, end: 0, partial: false })
         }
         if id == 0x64617461 {
             let .Some(f) = format else { return .None }
@@ -51,6 +53,7 @@ pub fn PcmDecoder.open_wav(data: [u8]) -> Option<PcmDecoder> {
             let whole = (end - body) / (f.width * f.channels) * (f.width * f.channels)
             return .Some(PcmDecoder {
                 encoding: f.encoding, width: f.width, rate: f.rate, channels: f.channels, at: body, end: body + whole,
+                partial: body + whole < end,
             })
         }
         at = body + size + size % 2
@@ -61,7 +64,7 @@ pub fn PcmDecoder.open_wav(data: [u8]) -> Option<PcmDecoder> {
 /// Treat all of `data` as interleaved little-endian 16-bit samples.
 pub fn PcmDecoder.raw_s16(data: [u8], rate: u64, channels: u64) -> PcmDecoder {
     let frame = channels * 2
-    PcmDecoder { encoding: .S16, width: 2, rate, channels, at: 0, end: data.len() / frame * frame }
+    PcmDecoder { encoding: .S16, width: 2, rate, channels, at: 0, end: data.len() / frame * frame, partial: data.len() % frame != 0 }
 }
 
 priv fn Encoding.width(e: Encoding) -> u64 {
@@ -87,6 +90,9 @@ priv fn sample(data: [u8], at: u64, encoding: Encoding) -> f32 {
         .F32 => std.f32.from_bits(std.bytes.load_u32_le(data, at)),
     }
 }
+
+/// Whether the audio stops within a sample, and `next` has got there.
+pub fn PcmDecoder.is_damaged(d: PcmDecoder) -> bool { d.partial && d.at >= d.end }
 
 /// Append `data`, whole frames of one or two channels, mixed to mono.
 @inline(always)
