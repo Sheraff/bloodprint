@@ -1,4 +1,4 @@
-# License
+# Origins and licenses
 
 Bloodprint is a rewrite of [Chromaprint](https://github.com/acoustid/chromaprint), which is
 Copyright (C) 2010-2016 Lukas Lalinsky and licensed under the MIT license. The files not listed below
@@ -10,7 +10,7 @@ are under that same license.
 others), which is licensed under the GNU Lesser General Public License, version 2.1 or later.
 
 As a whole, Bloodprint is therefore licensed under the
-[LGPL 2.1 or later](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html), as Chromaprint is.
+[LGPL 2.1](LICENSE) or later, as Chromaprint is.
 
 The recordings in `tests/data` come from Chromaprint's test suite, or are re-encoded from it.
 

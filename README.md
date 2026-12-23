@@ -136,4 +136,4 @@ let text = bloodprint.base64_encode(f.compressed()?)
 stretch that differs), `hash` condenses one into 32 bits, and `compress`
 and `decompress` convert between items and the compact encoding. Chromaprint's C API is not provided.
 
-[LGPL 2.1 or later](LICENSE.md), like Chromaprint.
+[LGPL 2.1](LICENSE) or later, like Chromaprint. [NOTICE.md](NOTICE.md) says which parts come from where.

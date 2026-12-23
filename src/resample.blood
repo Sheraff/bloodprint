@@ -2,7 +2,7 @@
 ///
 /// `Mixer` is the 16-bit path inside the library, `Downsampler` the float path that `fpcalc` gets from
 /// FFmpeg's libswresample. Both evaluate one Kaiser-windowed sinc per output sample, picked from a bank
-/// of phases. The algorithms and their rounding derive from FFmpeg (LGPL 2.1 or later), see LICENSE.
+/// of phases. The algorithms and their rounding derive from FFmpeg (LGPL 2.1 or later), see NOTICE.md.
 namespace bloodprint
 
 priv const FILTER_SIZE: f64 = 16.0
