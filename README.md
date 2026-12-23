@@ -103,6 +103,23 @@ older ones, and for a Raspberry Pi 4 or older:
 BLOOD_CPU=generic blood build --target linux-arm64 -o fpcalc
 ```
 
+## Development
+
+The scripts in `tools` compare builds with the official `fpcalc` 1.6.2. They need Python 3.10 and `ffmpeg`, and read
+`dist/fpcalc-linux-x64` (or `-arm64`), so build with `-o` that path.
+
+| | |
+|---|---|
+| `fetch.py [--music]` | Gets the official `fpcalc` and makes test files; with `--music`, also the recordings used for the numbers above |
+| `compare.py` | Fingerprints, durations and exit codes |
+| `options.py` | The command line |
+| `damage.py` | Exit codes for damaged files |
+| `fuzz.py` | Looks for crashes and hangs |
+| `bench.py`, `memory.py` | Time and memory; run nothing else meanwhile |
+| `acoustid.py` | Whether AcoustID finds the same recordings. Uses their free service sparingly; not for CI |
+
+CI runs the tests and all but the last three rows on x86-64 and arm64.
+
 ## Library
 
 ```blood

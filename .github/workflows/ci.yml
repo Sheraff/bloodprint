@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD: 0.0.20
+
+jobs:
+  test:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            toolchain: linux-x86_64
+            checksum: 84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            toolchain: linux-arm64
+            checksum: 0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c
+            # Builds that also run on a Raspberry Pi 4.
+            cpu: generic
+    env:
+      BLOOD_CPU: ${{ matrix.cpu }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Clang and FFmpeg
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends clang ffmpeg
+
+      - name: Install Blood
+        run: |
+          archive=blood-$BLOOD-${{ matrix.toolchain }}.tar.gz
+          cd "$RUNNER_TEMP"
+          curl -sSfLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v$BLOOD/$archive"
+          echo "${{ matrix.checksum }}  $archive" | sha256sum -c
+          mkdir -p ~/.blood/toolchains/v$BLOOD
+          tar -xzf "$archive" -C ~/.blood/toolchains/v$BLOOD
+          echo "$HOME/.blood/toolchains/v$BLOOD" >> "$GITHUB_PATH"
+
+      - run: blood check
+      - run: blood test
+      - run: blood build -o dist/fpcalc-linux-${{ matrix.arch }}
+
+      - name: Fetch the official fpcalc and make test files
+        run: python3 tools/fetch.py
+      - name: Compare fingerprints with the official fpcalc
+        run: python3 tools/compare.py
+      - name: Compare the command line
+        run: python3 tools/options.py
+      - name: Compare what damage does
+        run: python3 tools/damage.py 10
+      - name: Fuzz
+        run: python3 tools/fuzz.py 30
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fpcalc-linux-${{ matrix.arch }}
+          path: dist/
+      - name: Keep files that crash
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crashes-${{ matrix.arch }}
+          path: corpus/crashes/
+          if-no-files-found: ignore

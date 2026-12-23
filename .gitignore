@@ -9,3 +9,5 @@
 /bloodprint
 /fpcalc
 dist/
+corpus/
+__pycache__/
