@@ -43,8 +43,12 @@ jobs:
 
       - name: Install Clang and FFmpeg
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends clang ffmpeg
+          # Mirrors stall now and then.
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "15"; Acquire::https::Timeout "15";' | sudo tee /etc/apt/apt.conf.d/99ci
+          for attempt in 1 2 3; do
+            sudo timeout 60 apt-get update -q && sudo timeout 120 apt-get install -qy --no-install-recommends clang ffmpeg && exit
+          done
+          exit 1
 
       - name: Install Blood
         run: |
