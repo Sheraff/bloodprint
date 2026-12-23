@@ -153,9 +153,121 @@ test "options are checked like fpcalc checks them" {
     }
 }
 
+/// All low-rate audio of a decoder, at 11025 Hz.
+priv fn decode_all<D: Source>(mut d: D, data: [u8]) -> Vec<i16> {
+    let resampler = Downsampler.new(d.source_rate(), SAMPLE_RATE)
+    let out: Vec<i16> = []
+    while d.pull(data, mut resampler.input) { resampler.resample(mut out) }
+    resampler.finish(mut out)
+    out
+}
+
+priv fn decode_aac(data: [u8]) -> Vec<i16> {
+    let .Some(opened) = AacDecoder.open(data) else { return [] }
+    let d = move opened
+    decode_all(mut d, data)
+}
+
+priv fn decode_vorbis(data: [u8]) -> Vec<i16> {
+    let .Some(opened) = VorbisDecoder.open(data) else { return [] }
+    let d = move opened
+    decode_all(mut d, data)
+}
+
+test "AAC and Vorbis sound like the original" {
+    provide { std.sys.Host } {
+        let original = Fingerprinter.new(.Test2, 44100, 2)?
+        for _ in 0..3 { original.feed(load_audio_stereo()?) }
+        original.finish()
+        let samples = reference_mono()?.len()
+        for name in ["test_aac.m4a", "test_aac.aac", "test_he_aac.m4a", "test_vorbis.ogg"] {
+            let data = load(name)?
+            let audio = if name == "test_vorbis.ogg" { decode_vorbis(data) } else { decode_aac(data) }
+            // Containers know the length to within a packet, except that raw AAC includes the encoder's delay.
+            assert audio.len() * 4 >= samples - 4 && audio.len() * 4 <= samples + 2 * 2048 + 4 * 256
+            if name == "test_vorbis.ogg" { assert audio.len() == (samples + 3) / 4 }
+            // Raw AAC has no place to say how long the encoder's delay is. For HE-AAC, FFmpeg and so this decoder take
+            // the container's number to be in units half as long as they are.
+            let start: u64 = if name == "test_aac.aac" { 256 } else if name == "test_he_aac.m4a" { 752 } else { 0 }
+            let f = Fingerprinter.new(.Test2, SAMPLE_RATE, 1)?
+            for _ in 0..3 { f.feed(audio[start..start + samples / 4]) }
+            f.finish()
+            let count = std.num.min(f.items().len(), original.items().len())
+            let errors = 0u32
+            for i in 0..count { errors += (original.items()[i] ^ f.items()[i]).popcount() }
+            assert count > 10
+            assert errors.to_u64() <= count
+        }
+    }
+}
+
+test "block rendering matches the definition of the inverse MDCT" {
+    for (rate, phase) in [(44100u64, 0u64), (44100, 3), (48000, 1), (22050, 1)] {
+        let .Some(renderer) = BlockRenderer.new(rate, 2048, 256, phase, rate, 1.0, 1.0) else { assert false; return }
+        renderer.add_slope(sine_slope(1024))
+        renderer.add_slope(sine_slope(128))
+        let step = low_rate_step(rate)
+        let resampler = Downsampler.new(if rate % 11025 == 0 { rate } else { 11025 }, 11025)
+        let spectrum: Vec<f32> = [((i * i * 7919) % 201).to_f32() - 100.0 for i in 0..1024]
+        // Nine long blocks, to get past a batch, and one short one.
+        for i in 0..9 { renderer.add_long(spectrum, i * 4096, 0, 1) }
+        renderer.add_short(spectrum, 9 * 4096, 1, 1)
+        renderer.advance(10 * 4096, mut [])
+        let audio: Vec<f32> = []
+        renderer.flush(mut audio)
+        for (start, size, bins, long) in [
+            (0u64, 2048u64, renderer.long_bins, true), (8 * 4096, 2048, renderer.long_bins, true),
+            (9 * 4096, 256, renderer.short_bins, false),
+        ] {
+            for m in 0..size / step {
+                let n = m * step + phase
+                let sum = 0.0
+                for k in 0..bins {
+                    let hz = (k.to_f64() + 0.5) * rate.to_f64() / size.to_f64()
+                    // The matrix for short blocks is padded with bins that count for nothing.
+                    if !long && renderer.short_basis[k] == 0.0 && renderer.short_basis[bins + k] == 0.0 { continue }
+                    let gain = if resampler.taps > 0 { resampler_gain(resampler, rate, hz) } else { 1.0 }
+                    let turn = 2.0 * std.f64.PI / size.to_f64() * (n.to_f64() + size.to_f64() / 4.0 + 0.5) * (k.to_f64() + 0.5)
+                    sum += spectrum[k].to_f64() * gain * std.f64.cos(turn)
+                }
+                let half = size / 2
+                let slope: u64 = if long && n < half { 1024 } else { 128 }
+                let from_edge = if n < half { n } else { size - 1 - n }
+                let flat = (half - slope) / 2
+                let window = if from_edge < flat {
+                    0.0
+                } else if from_edge >= flat + slope {
+                    1.0
+                } else {
+                    std.f64.sin(std.f64.PI / (2 * slope).to_f64() * ((from_edge - flat).to_f64() + 0.5))
+                }
+                assert (audio[start / step + m].to_f64() - sum * window).abs() < 0.02
+            }
+        }
+    }
+}
+
+test "Ogg files with several songs or a missing end" {
+    provide { std.sys.Host } {
+        let data = load("test_vorbis.ogg")?
+        let whole = decode_vorbis(data)
+        // Half a file plays up to its last whole page.
+        let half = decode_vorbis(data[0..data.len() / 2])
+        assert half.len() < whole.len()
+        let twice = data.clone()
+        twice.append_copy(data)
+        for i in data.len()..twice.len() - 18 {
+            // Give the second copy, as a new stream, another serial number.
+            if twice[i] == 'O' && twice[i + 1] == 'g' && twice[i + 2] == 'g' && twice[i + 3] == 'S' { twice[i + 14] = twice[i + 14] ^ 1 }
+        }
+        assert VorbisDecoder.open(twice) is .None
+    }
+}
+
 test "corrupt input neither traps nor hangs" (seed: u64) {
     provide { std.sys.Host } {
-        for name in ["test.mp3", "test_joint_stereo.mp3", "test_mid_side.flac", "test_left_side.flac"] {
+        for name in ["test.mp3", "test_joint_stereo.mp3", "test_mid_side.flac", "test_left_side.flac", "test_aac.m4a", "test_aac.aac",
+            "test_he_aac.m4a", "test_vorbis.ogg"] {
             let data = load(name)?
             let x = (seed + 1) * 0x9e37_79b9
             for _ in 0..200 {
@@ -165,6 +277,8 @@ test "corrupt input neither traps nor hangs" (seed: u64) {
                 data[(x >> 8) % data.len()] = x.to_u8()
             }
             let _ = decode_mp3(data, seed % 2 == 0)
+            let _ = decode_aac(data)
+            let _ = decode_vorbis(data)
             if FlacDecoder.open(data) is .Some(o) {
                 let d = move o
                 let out: Vec<f32> = []

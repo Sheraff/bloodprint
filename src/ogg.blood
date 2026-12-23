@@ -1,0 +1,104 @@
+/// The Ogg container (RFC 3533): packets spread over pages.
+namespace bloodprint
+
+struct OggReader {
+    /// The stream to follow; pages of others are skipped.
+    serial: u32
+    /// The next page, and what is left of the current one.
+    page: u64
+    segment: u64
+    segments: Range
+    body: u64
+}
+
+@derive(Copy)
+struct OggPage {
+    /// 2 for the first page of a stream, 4 for the last.
+    flags: u8
+    /// The number of samples that end on this page, or all ones.
+    granule: u64
+    serial: u32
+    segments: Range
+    body: u64
+    end: u64
+}
+
+/// The page at `at`, if all of it is there.
+fn ogg_page(data: [u8], at: u64) -> Option<OggPage> {
+    if at + 27 > data.len() || std.bytes.load_u32_be(data, at) != 0x4f676753 || data[at + 4] != 0 { return .None }
+    let count = data[at + 26].to_u64()
+    let body = at + 27 + count
+    if body > data.len() { return .None }
+    let size = 0u64
+    for length in data[at + 27..body] { size += length.to_u64() }
+    if body + size > data.len() { return .None }
+    .Some(OggPage {
+        flags: data[at + 5]
+        granule: std.bytes.load_u64_le(data, at + 6)
+        serial: std.bytes.load_u32_le(data, at + 14)
+        segments: Range { from: at + 27, to: body }
+        body
+        end: body + size
+    })
+}
+
+fn OggReader.new(serial: u32, at: u64) -> OggReader {
+    OggReader { serial, page: at, segment: 0, segments: Range { from: 0, to: 0 }, body: 0 }
+}
+
+/// Go to the next page of this stream, resynchronizing if there is junk. `false` at the end.
+priv fn OggReader.turn_page(mut r: OggReader, data: [u8]) -> bool {
+    loop {
+        r.page = std.bytes.find(data, std.num.min(r.page, data.len()), data.len(), "OggS")
+        if r.page >= data.len() { return false }
+        if ogg_page(data, r.page) is .Some(p) {
+            r.page = p.end
+            if p.serial != r.serial { continue }
+            r.segments = p.segments
+            r.segment = p.segments.from
+            r.body = p.body
+            return true
+        }
+        r.page += 1
+    }
+}
+
+/// Copy the next packet to `packet`. `false` at the end.
+fn OggReader.next(mut r: OggReader, data: [u8], mut packet: Vec<u8>) -> bool {
+    packet.clear()
+    loop {
+        if r.segment >= r.segments.to {
+            if !r.turn_page(data) { return false }
+            continue
+        }
+        let length = data[r.segment].to_u64()
+        r.segment += 1
+        let end = r.body + length
+        packet.push_bytes(data[r.body..end])
+        r.body = end
+        // A segment that is not full ends the packet.
+        if length < 255 { return true }
+    }
+}
+
+/// The granule position at the end of the stream `serial`, and whether it is marked as its end. `None` if the file does not
+/// end with that stream.
+fn ogg_length(data: [u8], serial: u32) -> Option<(u64, bool)> {
+    // The largest page has 65,307 bytes.
+    let at = if data.len() > 65307 { data.len() - 65307 } else { 0 }
+    let last: Option<(u64, bool)> = .None
+    loop {
+        at = std.bytes.find(data, at, data.len(), "OggS")
+        if at >= data.len() { return last }
+        if ogg_page(data, at) is .Some(p) {
+            if p.serial != serial { last = .None }
+            if p.serial == serial && p.granule != std.u64.MAX && p.granule != 0 {
+                last = .Some((p.granule, (p.flags & 4) != 0))
+            }
+            at = p.end
+        } else {
+            at += 1
+        }
+        if at >= data.len() { return last }
+    }
+}

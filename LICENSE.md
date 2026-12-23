@@ -4,8 +4,9 @@ Bloodprint is a rewrite of [Chromaprint](https://github.com/acoustid/chromaprint
 Copyright (C) 2010-2016 Lukas Lalinsky and licensed under the MIT license. The files not listed below
 are under that same license.
 
-`src/resample.blood`, `src/mp3.blood`, `src/mp3_direct.blood` and `src/mp3_tables.blood` derive in part
-from [FFmpeg](https://ffmpeg.org) (Copyright (c) 2001-2012 Fabrice Bellard, Michael Niedermayer and
+`src/resample.blood`, `src/mp3.blood`, `src/mp3_direct.blood`, `src/mp3_tables.blood`, `src/aac.blood`,
+`src/aac_tables.blood`, `src/mp4.blood` and `src/vorbis.blood` derive in part from
+[FFmpeg](https://ffmpeg.org) (Copyright (c) 2001-2012 Fabrice Bellard, Michael Niedermayer and
 others), which is licensed under the GNU Lesser General Public License, version 2.1 or later.
 
 As a whole, Bloodprint is therefore licensed under the

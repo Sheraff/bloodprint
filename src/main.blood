@@ -24,7 +24,7 @@ priv const HELP: str = """
       -plain         Print the just the fingerprint in text format
       -version       Print version information
 
-    MP3, FLAC and WAV are decoded natively. For other formats, set FPCALC_FALLBACK to the path of an
+    MP3, AAC, Vorbis, FLAC and WAV are decoded natively. For other formats, set FPCALC_FALLBACK to the path of an
     original fpcalc to hand them over to, or have ffmpeg in PATH.
     """
 
@@ -276,7 +276,7 @@ priv fn Session.report(s: Session, o: Options) -> f64 needs { std.sys.Stdio } fa
 }
 
 /// What the native decoders have in common.
-priv trait Source {
+trait Source {
     fn source_rate(d: Self) -> u64
     fn source_ms(d: Self) -> Option<u64>
     fn pull(mut d: Self, data: [u8], mut out: Vec<f32>) -> bool
@@ -292,6 +292,18 @@ priv impl Source for FlacDecoder {
     fn source_rate(d: FlacDecoder) -> u64 { d.sample_rate() }
     fn source_ms(d: FlacDecoder) -> Option<u64> { d.duration_ms() }
     fn pull(mut d: FlacDecoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+}
+
+priv impl Source for AacDecoder {
+    fn source_rate(d: AacDecoder) -> u64 { d.sample_rate() }
+    fn source_ms(d: AacDecoder) -> Option<u64> { d.duration_ms() }
+    fn pull(mut d: AacDecoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+}
+
+priv impl Source for VorbisDecoder {
+    fn source_rate(d: VorbisDecoder) -> u64 { d.sample_rate() }
+    fn source_ms(d: VorbisDecoder) -> Option<u64> { d.duration_ms() }
+    fn pull(mut d: VorbisDecoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
 }
 
 priv impl Source for PcmDecoder {
@@ -337,6 +349,18 @@ priv fn run_native(data: [u8], o: Options) -> bool needs { std.sys.Stdio, std.sy
         run(mut owned, data, o)?
         return true
     }
+    if AacDecoder.open(data) is .Some(d) {
+        let owned = move d
+        run(mut owned, data, o)?
+        return true
+    }
+    if VorbisDecoder.open(data) is .Some(d) {
+        let owned = move d
+        run(mut owned, data, o)?
+        return true
+    }
+    // What says it is something else is not MP3, even if parts of it look like it.
+    if data.len() >= 8 && (data[4..8] == b"ftyp" || data[0..4] == b"OggS") { return false }
     if Mp3Decoder.open(data) is .Some(d) {
         let owned = move d
         run(mut owned, data, o)?

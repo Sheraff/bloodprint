@@ -1,0 +1,263 @@
+/// Turning MDCT spectra (AAC, Vorbis) into low-rate audio.
+///
+/// Fingerprints use a sixth of the spectrum of CD audio, so the inverse transform only looks at the bins
+/// below `HIGHEST_HZ` and only evaluates every `step`th sample. The signal is then sampled at a rate close
+/// to 11025 Hz without ever having existed at the full one. If the low rate is exactly 11025 Hz, the
+/// frequency response of the resampler that `fpcalc` would have used is applied to the bins as well.
+///
+/// With `n = step * m + phase`, the inverse MDCT of `size` samples,
+/// `x[n] = sum over k of X[k] * cos(2 pi / size * (n + size / 4 + 1/2) * (k + 1/2))`,
+/// is the real part of a complex DFT of `size / step` points over `k`, between two twiddles. Eight blocks go
+/// through that DFT at a time, one per SIMD lane. Short blocks are so small that a matrix does.
+namespace bloodprint
+
+/// `MAX_FREQ`, plus room for the skirts of the windows' spectra.
+priv const HIGHEST_HZ: f64 = 3800.0
+
+/// The low rate is the full rate divided by the largest power of two that leaves at least this.
+priv fn low_rate_step(rate: u64) -> u64 {
+    let step = 1u64
+    while step < 8 && rate / (step * 2) >= SAMPLE_RATE { step = step * 2 }
+    step
+}
+
+/// One end of a block's window, rising. The other end is one of these backwards.
+struct Slope {
+    /// The first half of a long and of a short block, sampled at the low rate; the short one is empty for slopes
+    /// that short blocks never have.
+    long_rise: Vec<f32>
+    long_fall: Vec<f32>
+    short_rise: Vec<f32>
+    short_fall: Vec<f32>
+}
+
+struct BlockRenderer {
+    step: u64
+    /// Which of every `step` samples to keep.
+    phase: u64
+    long_size: u64
+    short_size: u64
+    long_bins: u64
+    short_bins: u64
+    slopes: Vec<Slope>
+    /// Per bin of a long block, its gain times cosine and sine of the input twiddle.
+    before: Vec<f32>
+    /// Per low-rate sample of a long block, cosine and sine of the output twiddle, and where the DFT leaves it.
+    after: Vec<f32>
+    slots: Vec<u32>
+    /// Row `m` holds what each bin of a short block adds to low-rate sample `m`.
+    short_basis: Vec<f32>
+    spectra: Vec<f32>
+    jobs: [Job; 8]
+    waiting: u64
+    points: Vec<simd<f32, 8>>
+    /// Low-rate audio being overlapped, from low-rate sample `origin` on.
+    timeline: Vec<f32>
+    origin: u64
+    zeros: Vec<f32>
+    /// Scratch space for a batch, lanes interleaved.
+    audio: Vec<f32>
+    /// Audio before this full-rate sample is complete once waiting blocks are rendered.
+    frontier: u64
+}
+
+@derive(Copy)
+priv struct Job {
+    start: u64
+    rise: u64
+    fall: u64
+}
+
+/// The gain of `fpcalc`'s resampler from `rate` to 11025 Hz at frequency `hz`.
+priv fn resampler_gain(resampler: Downsampler, rate: u64, hz: f64) -> f64 {
+    let taps = resampler.taps
+    let center = ((taps - 1) / 2).to_f64()
+    let gain = 0.0
+    for i in 0..taps {
+        gain += resampler.bank[i].to_f64() * std.f64.cos(2.0 * std.f64.PI * hz / rate.to_f64() * (i.to_f64() - center))
+    }
+    gain
+}
+
+/// `None` for block sizes that do not divide well. Of every `low_rate_step(rate)` samples, the one at `phase` is kept.
+/// `heard_rate` is the rate at which `fpcalc` would have got the audio. The scales multiply the sums above.
+fn BlockRenderer.new(rate: u64, long_size: u64, short_size: u64, phase: u64, heard_rate: u64, long_scale: f64, short_scale: f64) -> Option<BlockRenderer> {
+    let step = low_rate_step(rate)
+    let points = long_size / step
+    if points > MAX_COMPLEX || points < 64 || short_size / step < 16 { return .None }
+    let long_bins = std.num.min((HIGHEST_HZ * long_size.to_f64() / rate.to_f64()).to_u64() + 2, long_size / 2 / step)
+    let short_bins = std.num.min((HIGHEST_HZ * short_size.to_f64() / rate.to_f64()).to_u64() + 2, short_size / 2 / step)
+    // Unless the low rate is the final one, a resampler with the same response follows.
+    let resampler = Downsampler.new(if rate == step * SAMPLE_RATE { heard_rate } else { SAMPLE_RATE }, SAMPLE_RATE)
+    let r = BlockRenderer {
+        step, phase, long_size, short_size, long_bins
+        short_bins: (short_bins + 7) / 8 * 8
+        slopes: []
+        before: Vec.with_capacity<f32>(long_bins * 2)
+        after: Vec.with_capacity<f32>(points * 2)
+        slots: Vec.with_capacity<u32>(points)
+        short_basis: Vec.with_capacity<f32>(short_size / step * (short_bins + 7))
+        spectra: std.Vec.filled(long_bins * 8, 0.0f32)
+        jobs: [Job { start: 0, rise: 0, fall: 0 }; 8]
+        waiting: 0
+        points: std.Vec.filled(points * 2, std.simd.f32x8.splat(0.0))
+        timeline: []
+        origin: 0
+        zeros: std.Vec.filled(64, 0.0f32)
+        audio: std.Vec.filled(points * 8, 0.0f32)
+        frontier: 0
+    }
+    // Where the first sample kept is relative to the transform's own origin, in low-rate samples.
+    let offset = (phase.to_f64() + long_size.to_f64() / 4.0 + 0.5) / step.to_f64()
+    for k in 0..long_bins {
+        let hz = (k.to_f64() + 0.5) * rate.to_f64() / long_size.to_f64()
+        let gain = long_scale * (if resampler.taps > 0 { resampler_gain(resampler, heard_rate, hz) } else { 1.0 })
+        let (sine, cosine) = std.f64.sin_cos(2.0 * std.f64.PI * offset * k.to_f64() / points.to_f64())
+        r.before.push((gain * cosine).to_f32())
+        r.before.push((gain * sine).to_f32())
+    }
+    for m in 0..points {
+        let (sine, cosine) = std.f64.sin_cos(std.f64.PI * (m.to_f64() + offset) / points.to_f64())
+        r.after.push(cosine.to_f32())
+        r.after.push(sine.to_f32())
+        r.slots.push(output_slot(m, points).to_u32())
+    }
+    let gains = [
+        (if k >= short_bins {
+            0.0
+        } else if resampler.taps > 0 {
+            short_scale * resampler_gain(resampler, heard_rate, (k.to_f64() + 0.5) * rate.to_f64() / short_size.to_f64())
+        } else {
+            short_scale
+        })
+        for k in 0..r.short_bins
+    ]
+    for m in 0..short_size / step {
+        let n = (m * step + phase).to_f64() + short_size.to_f64() / 4.0 + 0.5
+        for k in 0..r.short_bins {
+            let angle = 2.0 * std.f64.PI / short_size.to_f64() * n * (k.to_f64() + 0.5)
+            r.short_basis.push((gains[k] * std.f64.cos(angle)).to_f32())
+        }
+    }
+    .Some(r)
+}
+
+/// Add a window slope, given at the full rate, to be named by its index. The rest of a block's first half is
+/// zero before the slope and one after it.
+fn BlockRenderer.add_slope(mut r: BlockRenderer, rise: [f64]) {
+    let (long_rise, long_fall) = sample_slope(rise, r.long_size / 2, r.step, r.phase)
+    let short = rise.len() <= r.short_size / 2
+    let (short_rise, short_fall) = sample_slope(rise, if short { r.short_size / 2 } else { 0 }, r.step, r.phase)
+    r.slopes.push(Slope { long_rise, long_fall, short_rise, short_fall })
+}
+
+priv fn sample_slope(rise: [f64], half: u64, step: u64, phase: u64) -> (Vec<f32>, Vec<f32>) {
+    let up = Vec.with_capacity<f32>(half / step)
+    let down = Vec.with_capacity<f32>(half / step)
+    let flat = if half > rise.len() { (half - rise.len()) / 2 } else { 0 }
+    for m in 0..half / step {
+        let n = m * step + phase
+        for (at, up_side) in [(n, true), (half - 1 - n, false)] {
+            let value = if at < flat { 0.0 } else if at < flat + rise.len() { rise[at - flat] } else { 1.0 }
+            if up_side { up.push(value.to_f32()) } else { down.push(value.to_f32()) }
+        }
+    }
+    (up, down)
+}
+
+/// Make room for `count` low-rate samples from full-rate sample `start` on. Returns how many of them to leave out, and where
+/// the rest go in the timeline.
+priv fn BlockRenderer.reach(mut r: BlockRenderer, start: u64, count: u64) -> (u64, u64) {
+    let first = start / r.step
+    let lead = std.num.min(if first < r.origin { r.origin - first } else { 0 }, count)
+    let at = first + lead - r.origin
+    let end = at + count - lead
+    while r.timeline.len() < end { r.timeline.append_copy(r.zeros) }
+    (lead, at)
+}
+
+/// Add a long block whose first sample is full-rate sample `start`. Only `spectrum[..long_bins]` is used.
+fn BlockRenderer.add_long(mut r: BlockRenderer, spectrum: [f32], start: u64, rise: u64, fall: u64) {
+    if r.waiting == 8 { r.render_waiting() }
+    let at = r.waiting * r.long_bins
+    for k in 0..r.long_bins { r.spectra[at + k] = spectrum[k] }
+    r.jobs[r.waiting] = Job { start, rise, fall }
+    r.waiting += 1
+}
+
+/// Add a short block. Only `spectrum[..short_bins]` is used.
+@overflow(wrap)
+fn BlockRenderer.add_short(mut r: BlockRenderer, spectrum: [f32], start: u64, rise: u64, fall: u64) {
+    let count = r.short_size / r.step
+    let (lead, at) = r.reach(start, count)
+    let bins = r.short_bins
+    let x = spectrum[0..bins]
+    let half = count / 2
+    for m in lead..count {
+        let window = if m < half { r.slopes[rise].short_rise[m] } else { r.slopes[fall].short_fall[m - half] }
+        r.timeline[at + m - lead] += dot(x, r.short_basis[m * bins..(m + 1) * bins]) * window
+    }
+}
+
+/// Promise that the window of any later block is zero before full-rate sample `to`, and move audio that is complete to `out`.
+fn BlockRenderer.advance(mut r: BlockRenderer, to: u64, mut out: Vec<f32>) {
+    r.frontier = to
+    if r.waiting == 8 { r.render_waiting() }
+    if r.waiting == 0 { r.emit(mut out) }
+}
+
+/// Render what is waiting and move all audio before the frontier to `out`.
+fn BlockRenderer.flush(mut r: BlockRenderer, mut out: Vec<f32>) {
+    if r.waiting > 0 { r.render_waiting() }
+    r.emit(mut out)
+}
+
+priv fn BlockRenderer.emit(mut r: BlockRenderer, mut out: Vec<f32>) {
+    let count = r.frontier / r.step - r.origin
+    if count == 0 { return }
+    let _ = r.reach(r.origin * r.step, count)
+    out.reserve(count)
+    for x in r.timeline.view_of()[0..count] { out.push(x) }
+    cut(mut r.timeline, 0, count)
+    r.origin += count
+}
+
+@overflow(wrap)
+priv fn BlockRenderer.render_waiting(mut r: BlockRenderer) {
+    let bins = r.long_bins
+    let points = r.slots.len()
+    let zero = std.simd.f32x8.splat(0.0)
+    for k in 0..bins {
+        let x = std.simd.f32x8.from_array([
+            r.spectra[k], r.spectra[bins + k], r.spectra[2 * bins + k], r.spectra[3 * bins + k],
+            r.spectra[4 * bins + k], r.spectra[5 * bins + k], r.spectra[6 * bins + k], r.spectra[7 * bins + k],
+        ])
+        // The DFT at hand is the forward one; conjugating its input and output inverts it.
+        r.points[2 * k] = x * std.simd.f32x8.splat(r.before[2 * k])
+        r.points[2 * k + 1] = x * std.simd.f32x8.splat(-r.before[2 * k + 1])
+    }
+    for i in 2 * bins..2 * points { r.points[i] = zero }
+    transform(mut r.points, points)
+    for m in 0..points {
+        let slot = r.slots[m].to_u64() * 2
+        let y = std.simd.f32x8.fma(
+            r.points[slot], std.simd.f32x8.splat(r.after[2 * m]),
+            r.points[slot + 1] * std.simd.f32x8.splat(r.after[2 * m + 1]),
+        )
+        y.store_slice(mut r.audio, m * 8)
+    }
+    for lane in 0..r.waiting {
+        let job = r.jobs[lane]
+        let (lead, at) = r.reach(job.start, points)
+        let half = points / 2
+        let rise: [f32] = r.slopes[job.rise].long_rise
+        let fall: [f32] = r.slopes[job.fall].long_fall
+        let audio: [f32] = r.audio
+        // The lead is under a zero window, and is at most the first half.
+        let first = std.num.min(lead, half)
+        let into = r.timeline.slice_mut(at, at + points - lead)
+        for m in first..half { into[m - lead] += audio[m * 8 + lane] * rise[m] }
+        for m in std.num.max(lead, half)..points { into[m - lead] += audio[m * 8 + lane] * fall[m - half] }
+    }
+    r.waiting = 0
+}

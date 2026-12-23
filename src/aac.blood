@@ -1,0 +1,933 @@
+/// An AAC-LC decoder (ISO/IEC 14496-3) that produces mono, up to 3520 Hz, at a low rate.
+///
+/// Unlike in MP3, nothing says how long the Huffman coded part is, so all of the first channel has to be
+/// read; but values above the useful bins are skipped rather than computed, and the last channel can
+/// stop there. The channels are mixed before the inverse transform, except when their windows differ.
+///
+/// HE-AAC is AAC-LC at half the sampling rate plus a recipe for synthesizing the upper half of the spectrum, which can be
+/// ignored. That holds for its stereo form only: version 2 also synthesizes the stereo image, and mono streams may turn
+/// out to be version 2, so those are left to the fallback.
+namespace bloodprint
+
+priv const SHORT: u64 = 2
+
+/// Coefficients are meant for 16-bit output, from transforms with a factor of two over their size.
+priv const AAC_SCALE: f64 = 1.0 / 32768.0
+
+/// A filter over part of a spectrum that shapes noise in time.
+@derive(Copy)
+priv struct Shaper {
+    start: u64 = 0
+    end: u64 = 0
+    order: u64 = 0
+    /// Whether it runs from high frequencies to low.
+    down: bool = false
+    lpc: [f32; 12] = [0.0; 12]
+}
+
+/// Side information of one channel for one frame.
+priv struct AacChannel {
+    /// 0 long, 1 start, 2 eight short, 3 stop.
+    sequence: u64
+    /// Whether windows are Kaiser-Bessel derived rather than sines, now and in the previous frame.
+    kaiser: bool
+    kaiser_before: bool
+    bands: u64
+    groups: u64
+    group_sizes: [u64; 8]
+    /// By group and band: the codebook, and the scale it implies.
+    books: [u8; 128]
+    scales: [f32; 128]
+    pulses: u64
+    pulse_at: [u64; 4]
+    pulse_height: [f32; 4]
+    shapers: [Shaper; 8]
+    shaper_count: u64
+}
+
+priv const NOISE: u8 = 13
+priv const INTENSITY_NEGATIVE: u8 = 14
+
+priv fn AacChannel.new() -> AacChannel {
+    AacChannel {
+        sequence: 0, kaiser: false, kaiser_before: false, bands: 0, groups: 1, group_sizes: [1; 8]
+        books: [0; 128], scales: [0.0; 128], pulses: 0, pulse_at: [0; 4], pulse_height: [0.0; 4]
+        shapers: [Shaper {}; 8], shaper_count: 0
+    }
+}
+
+/// Where packets come from.
+priv enum AacPackets {
+    Mp4,
+    /// Packets with their own headers.
+    Adts,
+}
+
+pub struct AacDecoder {
+    priv packets: AacPackets
+    priv track: Mp4Track
+    /// In an ADTS stream, the next header.
+    priv at: u64
+    priv rate: u64
+    priv rate_index: u64
+    priv channels: u64
+    priv duration_ms: u64
+    priv renderer: BlockRenderer
+    /// Low-rate samples still to drop, and to make up, at the start.
+    priv skip: u64
+    priv missing: u64
+    /// By how much the audio would be too long for that.
+    priv late: u64
+    priv frame: u64
+    priv finished: bool
+    /// The current packet, with padding.
+    priv packet: Vec<u8>
+    priv padding: Vec<u8>
+    priv first: AacChannel
+    priv second: AacChannel
+    priv noise: u32
+    priv first_lines: Vec<f32>
+    priv second_lines: Vec<f32>
+}
+
+@derive(Copy)
+priv struct AdtsHeader {
+    size: u64
+    header: u64
+    rate_index: u64
+    channels: u64
+}
+
+priv fn adts_header(data: [u8], at: u64) -> Option<AdtsHeader> {
+    if at + 7 > data.len() || data[at] != 0xff || (data[at + 1] & 0xf6) != 0xf0 { return .None }
+    let word = std.bytes.load_u32_be(data, at + 2)
+    let profile = word >> 30
+    let rate_index = ((word >> 26) & 15).to_u64()
+    let channels = ((word >> 22) & 7).to_u64()
+    let size = ((word >> 5) & 0x1fff).to_u64()
+    let header: u64 = if (data[at + 1] & 1) == 1 { 7 } else { 9 }
+    // Low complexity, one block per packet.
+    if profile != 1 || rate_index > 11 || channels == 0 || channels > 2 || (data[at + 6] & 3) != 0 || size <= header {
+        return .None
+    }
+    .Some(AdtsHeader { size, header, rate_index, channels })
+}
+
+/// How much later than its core FFmpeg's HE-AAC output is, in output samples: the delay of its filter banks.
+priv const REPLICATION_DELAY: u64 = 962
+
+@derive(Copy)
+priv struct AudioConfig {
+    rate_index: u64
+    channels: u64
+    /// Whether this is HE-AAC. `rate_index` then is that of its core.
+    replicates: bool
+}
+
+/// `None` for anything but AAC-LC and HE-AAC with 1024 samples per packet.
+priv fn read_audio_config(config: [u8]) -> Option<AudioConfig> {
+    let data = config.to_vec()
+    for _ in 0..16 { data.push(0) }
+    let pos = 0u64
+    let kind = take_bits(data, mut pos, 5)
+    let rate_index = take_bits(data, mut pos, 4)
+    let channels = take_bits(data, mut pos, 4)
+    let replicates = kind == 5
+    if replicates {
+        // The output rate and the kind of the core.
+        let doubled = take_bits(data, mut pos, 4)
+        kind = take_bits(data, mut pos, 5)
+        if rate_index > 11 || doubled > 11 || AAC_RATES[doubled] != 2 * AAC_RATES[rate_index] { return .None }
+    }
+    let short_frames = take_bits(data, mut pos, 1)
+    let core = take_bits(data, mut pos, 1)
+    if kind != 2 || rate_index > 11 || channels == 0 || channels > 2 || short_frames == 1 || core == 1 { return .None }
+    pos += 1
+    // An appended extension may announce spectral band replication (HE-AAC).
+    if pos + 17 <= config.len() * 8 && take_bits(data, mut pos, 11) == 0x2b7 && take_bits(data, mut pos, 5) == 5 {
+        if take_bits(data, mut pos, 1) == 1 {
+            replicates = true
+            let doubled = take_bits(data, mut pos, 4)
+            if doubled > 11 || AAC_RATES[doubled] != 2 * AAC_RATES[rate_index] { return .None }
+        }
+    }
+    .Some(AudioConfig { rate_index, channels, replicates })
+}
+
+/// `None` if this is not AAC in an MP4 file or an ADTS stream, or needs features left to the fallback.
+pub fn AacDecoder.open(data: [u8]) -> Option<AacDecoder> {
+    if Mp4Track.open(data) is .Some(opened) {
+        let track = move opened
+        let .Some(config) = read_audio_config(track.config) else { return .None }
+        return AacDecoder.new(data, .Mp4, move track, 0, config)
+    }
+    let start = id3v2_size(data)
+    // Three headers in a row that agree are no coincidence.
+    let .Some(h) = adts_header(data, start) else { return .None }
+    let at = start
+    for _ in 0..3 {
+        if at == data.len() { break }
+        let .Some(next) = adts_header(data, at) else { return .None }
+        if next.rate_index != h.rate_index || next.channels != h.channels { return .None }
+        at += next.size
+    }
+    let frames = 0u64
+    at = start
+    while adts_header(data, at) is .Some(next) {
+        frames += 1
+        at += next.size
+    }
+    let duration = frames * 1024 * 1000 / AAC_RATES[h.rate_index]
+    let none = Range { from: 0, to: 0 }
+    let track = Mp4Track {
+        config: [], skip: 0, packets: 0, duration_ms: duration, sizes: none, fixed_size: 0, runs: none, offsets: none
+        wide_offsets: false
+    }
+    AacDecoder.new(data, .Adts, move track, start, AudioConfig { rate_index: h.rate_index, channels: h.channels, replicates: false })
+}
+
+priv fn AacDecoder.new(
+    data: [u8], move packets: AacPackets, move track: Mp4Track, at: u64, config: AudioConfig,
+) -> Option<AacDecoder> {
+    let AudioConfig { rate_index, channels, replicates } = config
+    let rate = AAC_RATES[rate_index]
+    // The first low-rate sample is the first one to keep. For HE-AAC it can lie before the core's first sample, because
+    // of the delay; silence takes the place of what is missing.
+    let step = low_rate_step(rate)
+    let track_skip = track.skip
+    let skip = track_skip
+    let missing = 0u64
+    if replicates {
+        skip = track.skip / 2
+        if skip < REPLICATION_DELAY / 2 {
+            missing = (REPLICATION_DELAY / 2 - skip + step - 1) / step
+            skip = skip + missing * step - REPLICATION_DELAY / 2
+        } else {
+            skip -= REPLICATION_DELAY / 2
+        }
+    }
+    let heard_rate = if replicates { 2 * rate } else { rate }
+    let made = BlockRenderer.new(rate, 2048, 256, skip % step, heard_rate, AAC_SCALE / 1024.0, AAC_SCALE / 128.0)
+    let .Some(renderer) = move made else { return .None }
+    renderer.add_slope(sine_slope(1024))
+    renderer.add_slope(kaiser_slope(1024, 4.0))
+    renderer.add_slope(sine_slope(128))
+    renderer.add_slope(kaiser_slope(128, 6.0))
+    let d = AacDecoder {
+        packets
+        duration_ms: track.duration_ms
+        track, at, rate, rate_index, channels, missing
+        late: if replicates { REPLICATION_DELAY / 2 / step } else { 0 }
+        skip: skip / step
+        renderer
+        frame: 0
+        finished: false
+        packet: []
+        padding: std.Vec.zeroed_u8(1024)
+        first: AacChannel.new()
+        second: AacChannel.new()
+        noise: FIRST_NOISE
+        first_lines: std.Vec.filled(1024 + 128, 0.0f32)
+        second_lines: std.Vec.filled(1024 + 128, 0.0f32)
+    }
+    let .Some(content) = d.inspect(data) else { return .None }
+    if replicates { return if channels == 2 { .Some(d) } else { .None } }
+    // HE-AAC can hide in a stream that does not say so.
+    if !content.replicates {
+        // FFmpeg drops the delay of this encoder, unless the container already said how long it is.
+        if content.by_faac && track_skip == 0 { d.skip += 1024 / step }
+        return .Some(d)
+    }
+    let AacDecoder { packets, track, .. } = move d
+    AacDecoder.new(data, move packets, move track, at, AudioConfig { rate_index, channels, replicates: true })
+}
+
+priv fn sine_slope(length: u64) -> Vec<f64> {
+    [std.f64.sin(std.f64.PI / (2 * length).to_f64() * (i.to_f64() + 0.5)) for i in 0..length]
+}
+
+/// The Kaiser-Bessel derived window.
+priv fn kaiser_slope(length: u64, alpha: f64) -> Vec<f64> {
+    let sums: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..length + 1 {
+        let x = 2.0 * i.to_f64() / length.to_f64() - 1.0
+        let inside = 1.0 - x * x
+        sum += bessel_i0(std.f64.PI * alpha * std.f64.sqrt(if inside > 0.0 { inside } else { 0.0 }))
+        sums.push(sum)
+    }
+    [std.f64.sqrt(sums[i] / sum) for i in 0..length]
+}
+
+/// The rate of the samples `next` returns.
+pub fn AacDecoder.sample_rate(d: AacDecoder) -> u64 { d.rate / d.renderer.step }
+
+pub fn AacDecoder.duration_ms(d: AacDecoder) -> Option<u64> { .Some(d.duration_ms) }
+
+/// Copy the next packet to `packet`. `false` at the end.
+priv fn AacDecoder.load_packet(mut d: AacDecoder, data: [u8]) -> bool {
+    let range = Range { from: 0, to: 0 }
+    if d.packets is .Mp4 {
+        let .Some(next) = d.track.next(data) else { return false }
+        range = next
+    } else {
+        loop {
+            if d.at + 7 > data.len() { return false }
+            if adts_header(data, d.at) is .Some(h) {
+                if h.rate_index == d.rate_index && h.channels == d.channels {
+                    range = Range { from: d.at + h.header, to: std.num.min(d.at + h.size, data.len()) }
+                    d.at += h.size
+                    break
+                }
+            }
+            d.at += 1
+        }
+    }
+    let size = std.num.min(range.to - range.from, 1 << 16)
+    d.packet.clear()
+    d.packet.push_bytes(data[range.from..range.from + size])
+    // Reading checks for the end once per band, which can take 512 bytes.
+    d.packet.append_copy(d.padding)
+    true
+}
+
+/// Append more audio to `out`; `false` at the end.
+pub fn AacDecoder.next(mut d: AacDecoder, data: [u8], mut out: Vec<f32>) -> bool {
+    let from = out.len()
+    loop {
+        if d.finished { return false }
+        while d.missing > 0 {
+            out.push(0.0)
+            d.missing -= 1
+            if d.missing == 0 { return true }
+        }
+        if d.load_packet(data) {
+            // A damaged packet is silent.
+            let _ = try d.decode_packet(true)
+            d.frame += 1
+            d.renderer.advance(d.frame * 1024, mut out)
+        } else {
+            d.finished = true
+            d.renderer.flush(mut out)
+            // The delay at the start of HE-AAC does not make it longer.
+            out.truncate(std.num.max(out.len() - std.num.min(d.late, out.len()), from))
+        }
+        if out.len() > from { break }
+    }
+    let drop = std.num.min(d.skip, out.len() - from)
+    if drop > 0 { cut(mut out, from, from + drop) }
+    d.skip -= drop
+    true
+}
+
+/// Read the first packet, and rewind. `None` if it is not what the stream claimed to be.
+priv fn AacDecoder.inspect(mut d: AacDecoder, data: [u8]) -> Option<PacketContent> {
+    let at = d.at
+    let found: Option<PacketContent> = .None
+    if d.load_packet(data) { found = (try d.decode_packet(false)).ok() }
+    d.at = at
+    d.track.packet = 0
+    d.track.chunk = 0
+    d.track.run = 0
+    d.track.left_in_chunk = 0
+    d.first = AacChannel.new()
+    d.second = AacChannel.new()
+    d.noise = FIRST_NOISE
+    found
+}
+
+/// What the first packet tells about the stream.
+@derive(Copy)
+priv struct PacketContent {
+    /// It has the extension that makes this HE-AAC.
+    replicates: bool = false
+    /// It is signed by the encoder FAAC.
+    by_faac: bool = false
+}
+
+/// The letters "libfaac".
+priv const LIBFAAC: u64 = 0x6c_6962_6661_6163
+
+/// Decode the packet's channels and hand them to the renderer. Unless this is `for_audio`, only read the packet to its end.
+priv fn AacDecoder.decode_packet(mut d: AacDecoder, for_audio: bool) -> PacketContent fails { Corrupt } {
+    let end = (d.packet.len() - 1024) * 8
+    let pos = 0u64
+    let content = PacketContent {}
+    loop {
+        if pos + 3 > end { fail Corrupt {} }
+        let element = take_bits(d.packet, mut pos, 3)
+        if element == 7 { return content }
+        let id = take_bits(d.packet, mut pos, 4)
+        match element {
+            0 | 1 => {
+                if (element == 1) != (d.channels == 2) { fail Corrupt {} }
+                if element == 0 { d.decode_single(mut pos, end, for_audio)? } else { d.decode_pair(mut pos, end, for_audio)? }
+                // What may follow is of no use.
+                if for_audio { return content }
+            },
+            4 => {
+                // A data stream.
+                let align = take_bits(d.packet, mut pos, 1)
+                let count = take_bits(d.packet, mut pos, 8)
+                if count == 255 { count += take_bits(d.packet, mut pos, 8) }
+                if align == 1 { pos = (pos + 7) / 8 * 8 }
+                pos += count * 8
+            },
+            6 => {
+                // Filling, or an extension.
+                let count = id
+                if count == 15 { count = take_bits(d.packet, mut pos, 8) + 14 }
+                if count > 0 && pos + count * 8 <= end {
+                    let kind = peek(d.packet, pos) >> 60
+                    if kind == 13 || kind == 14 { content.replicates = true }
+                    // The letters come after four bits of type and thirteen of filling.
+                    if kind == 0 && count >= 10 && peek(d.packet, pos + 17) >> 8 == LIBFAAC { content.by_faac = true }
+                }
+                pos += count * 8
+            },
+            // Coupling, bass and layout elements do not occur in plain mono or stereo.
+            _ => { fail Corrupt {} },
+        }
+    }
+}
+
+priv fn read_window_info(main: [u8], mut pos: u64, rate_index: u64, mut c: AacChannel) fails { Corrupt } {
+    pos += 1
+    c.sequence = take_bits(main, mut pos, 2)
+    c.kaiser_before = c.kaiser
+    c.kaiser = take_bits(main, mut pos, 1) == 1
+    c.groups = 1
+    c.group_sizes[0] = 1
+    if c.sequence == SHORT {
+        c.bands = take_bits(main, mut pos, 4)
+        for _ in 0..7 {
+            if take_bits(main, mut pos, 1) == 1 {
+                c.group_sizes[c.groups - 1] += 1
+            } else {
+                c.group_sizes[c.groups] = 1
+                c.groups += 1
+            }
+        }
+        if c.bands > SHORT_BAND_COUNTS[rate_index] { fail Corrupt {} }
+    } else {
+        c.bands = take_bits(main, mut pos, 6)
+        let predicts = take_bits(main, mut pos, 1)
+        if c.bands > LONG_BAND_COUNTS[rate_index] || predicts == 1 { fail Corrupt {} }
+    }
+}
+
+/// The edges of a channel's bands in one window.
+@inline
+priv fn AacChannel.edge(c: AacChannel, rate_index: u64, band: u64) -> u64 {
+    if c.sequence == SHORT { SHORT_BAND_EDGES[rate_index][band].to_u64() } else { LONG_BAND_EDGES[rate_index][band].to_u64() }
+}
+
+/// Everything about a channel that precedes its spectrum.
+priv fn read_channel(main: [u8], mut pos: u64, end: u64, rate_index: u64, shared_window: bool, mut c: AacChannel) fails { Corrupt } {
+    let gain = take_bits(main, mut pos, 8).to_i64()
+    if !shared_window { read_window_info(main, mut pos, rate_index, mut c)? }
+    let bands = c.bands
+
+    // Runs of bands with the same codebook.
+    let width: u64 = if c.sequence == SHORT { 3 } else { 5 }
+    for group in 0..c.groups {
+        let band = 0u64
+        while band < bands {
+            let book = take_bits(main, mut pos, 4).to_u8()
+            if book == 12 { fail Corrupt {} }
+            let until = band
+            loop {
+                let more = take_bits(main, mut pos, width)
+                until += more
+                if until > bands || pos > end { fail Corrupt {} }
+                if more != (1u64 << width) - 1 { break }
+            }
+            while band < until {
+                c.books[group * bands + band] = book
+                band += 1
+            }
+        }
+    }
+
+    // Three kinds of scale, each coded as differences.
+    let level = gain
+    let noise = gain - 90
+    let position = 0i64
+    let first_noise = true
+    for i in 0..c.groups * bands {
+        let book = c.books[i]
+        if book == 0 {
+            c.scales[i] = 0.0
+            continue
+        }
+        let change = 0i64
+        if book == NOISE && first_noise {
+            first_noise = false
+            change = take_bits(main, mut pos, 9).to_i64() - 256
+        } else {
+            let word = peek(main, pos)
+            let entry = SCALES[word >> 54]
+            if entry >= SPECTRAL_NODE { entry = SCALES[(entry ^ SPECTRAL_NODE).to_u64() + ((word >> 45) & 511)] }
+            pos += (entry >> 8).to_u64()
+            change = (entry & 255).to_i64() - 60
+        }
+        if book == NOISE {
+            noise += change
+            c.scales[i] = quarter_power(std.num.clamp(noise, -100, 155))
+        } else if book >= INTENSITY_NEGATIVE {
+            position += change
+            c.scales[i] = quarter_power(-std.num.clamp(position, -155, 100))
+        } else {
+            level += change
+            if level < 0 || level > 255 { fail Corrupt {} }
+            c.scales[i] = quarter_power(level - 100)
+        }
+    }
+    if pos > end { fail Corrupt {} }
+
+    c.pulses = 0
+    if take_bits(main, mut pos, 1) == 1 {
+        if c.sequence == SHORT { fail Corrupt {} }
+        let count = take_bits(main, mut pos, 2) + 1
+        let band = take_bits(main, mut pos, 6)
+        if band >= LONG_BAND_COUNTS[rate_index] { fail Corrupt {} }
+        let at = c.edge(rate_index, band)
+        for i in 0..count {
+            at += take_bits(main, mut pos, 5)
+            if at >= 1024 { fail Corrupt {} }
+            c.pulse_at[i] = at
+            c.pulse_height[i] = take_bits(main, mut pos, 4).to_f32()
+        }
+        c.pulses = count
+    }
+    c.shaper_count = 0
+    if take_bits(main, mut pos, 1) == 1 { read_shapers(main, mut pos, rate_index, mut c)? }
+    // Gain control belongs to another profile.
+    if take_bits(main, mut pos, 1) == 1 || pos > end { fail Corrupt {} }
+}
+
+/// `2 ^ (q / 4)`.
+priv fn quarter_power(q: i64) -> f32 { GAINS[(q + GAIN_BIAS).to_u64() & 511] }
+
+priv fn read_shapers(main: [u8], mut pos: u64, rate_index: u64, mut c: AacChannel) fails { Corrupt } {
+    let short = c.sequence == SHORT
+    let bands = if short { SHORT_BAND_COUNTS[rate_index] } else { LONG_BAND_COUNTS[rate_index] }
+    let shaped = if short { SHORT_SHAPED_BANDS[rate_index] } else { LONG_SHAPED_BANDS[rate_index] }
+    let highest = std.num.min(shaped, c.bands)
+    for window in 0..(if short { 8u64 } else { 1 }) {
+        let count = take_bits(main, mut pos, if short { 1 } else { 2 })
+        if count == 0 { continue }
+        let fine = take_bits(main, mut pos, 1)
+        let bottom = bands
+        for _ in 0..count {
+            let top = bottom
+            let length = take_bits(main, mut pos, if short { 4 } else { 6 })
+            let order = take_bits(main, mut pos, if short { 3 } else { 5 })
+            bottom = if length > top { 0 } else { top - length }
+            if order > (if short { 7u64 } else { 12 }) { fail Corrupt {} }
+            if order == 0 { continue }
+            let s = Shaper { order, down: take_bits(main, mut pos, 1) == 1 }
+            let compressed = take_bits(main, mut pos, 1)
+            let table = SHAPING[2 * compressed + fine]
+            // Reflection coefficients to a direct filter.
+            for i in 0..order {
+                let r = -table[take_bits(main, mut pos, fine + 3 - compressed)]
+                s.lpc[i] = r
+                for j in 0..(i + 1) / 2 {
+                    let f = s.lpc[j]
+                    let b = s.lpc[i - 1 - j]
+                    s.lpc[j] = f + r * b
+                    s.lpc[i - 1 - j] = b + r * f
+                }
+            }
+            s.start = window * 128 + c.edge(rate_index, std.num.min(bottom, highest))
+            s.end = window * 128 + c.edge(rate_index, std.num.min(top, highest))
+            if s.start < s.end && c.shaper_count < 8 {
+                c.shapers[c.shaper_count] = s
+                c.shaper_count += 1
+            }
+        }
+    }
+}
+
+priv fn AacChannel.line_in_window(c: AacChannel, line: u64) -> u64 { if c.sequence == SHORT { line % 128 } else { line } }
+
+/// How many lines of each window are needed to get the first `useful` right.
+priv fn AacChannel.lines_needed(c: AacChannel, useful: u64) -> u64 {
+    let needed = useful
+    for s in c.shapers[0..c.shaper_count] {
+        // A filter that starts at the top needs everything it passes on the way down.
+        if s.down && c.line_in_window(s.start) < useful {
+            needed = std.num.max(needed, if c.sequence == SHORT { 128 } else { s.end })
+        }
+    }
+    needed
+}
+
+priv fn AacChannel.is_shaped(c: AacChannel, useful: u64) -> bool {
+    for s in c.shapers[0..c.shaper_count] { if c.line_in_window(s.start) < useful { return true } }
+    false
+}
+
+@overflow(wrap)
+priv fn AacChannel.shape(c: AacChannel, needed: u64, mut lines: [f32]) {
+    for s in c.shapers[0..c.shaper_count] {
+        let window = if c.sequence == SHORT { s.start / 128 * 128 } else { 0 }
+        let end = if s.down { s.end } else { std.num.min(s.end, window + needed) }
+        if end <= s.start || end - s.start > 1024 { continue }
+        let size = end - s.start
+        for m in 0..size {
+            let at = if s.down { end - 1 - m } else { s.start + m }
+            let x = lines[at]
+            for i in 1..std.num.min(m, s.order) + 1 { x -= lines[if s.down { at + i } else { at - i }] * s.lpc[i - 1] }
+            lines[at] = x
+        }
+    }
+}
+
+priv const FIRST_NOISE: u32 = 0x1f2e3d4c
+
+/// The noise generator FFmpeg uses, so that the noise is the same.
+@inline(always)
+@overflow(wrap)
+priv fn next_noise(state: u32) -> u32 { state * 1664525 + 1013904223 }
+
+/// Read the spectrum: the first `needed` lines of every window, scaled. If `last`, nothing after it matters, so
+/// stop there, leaving `pos` anywhere.
+@overflow(wrap)
+priv fn read_spectrum(
+    main: [u8], mut pos: u64, end: u64, rate_index: u64, c: AacChannel, needed: u64, last: bool,
+    mut noise: u32, mut lines: [f32],
+) fails { Corrupt } {
+    let first_window = 0u64
+    let windows: u64 = if c.sequence == SHORT { 8 } else { 1 }
+    let covered = c.edge(rate_index, c.bands)
+    for window in 0..windows { for i in covered..needed { lines[window * 128 + i] = 0.0 } }
+    let skipping = false
+    for group in 0..c.groups {
+        for band in 0..c.bands {
+            let from = c.edge(rate_index, band)
+            let width = c.edge(rate_index, band + 1) - from
+            let wanted = from < needed
+            if last && !wanted && group + 1 == c.groups { skipping = true }
+            let index = group * c.bands + band
+            let book = c.books[index].to_u64()
+            for window in first_window..first_window + c.group_sizes[group] {
+                let at = window * 128 + from
+                if book == NOISE.to_u64() {
+                    let energy = 0.0f32
+                    for i in 0..width {
+                        noise = next_noise(noise)
+                        if wanted {
+                            let x = noise.to_i32().to_f32()
+                            lines[at + i] = x
+                            energy += x * x
+                        }
+                    }
+                    let scale = c.scales[index] / std.f32.sqrt(energy)
+                    if wanted { for i in 0..width { lines[at + i] = lines[at + i] * scale } }
+                } else if book == 0 || book > NOISE.to_u64() {
+                    if wanted { for i in 0..width { lines[at + i] = 0.0 } }
+                } else if !skipping {
+                    let scale = c.scales[index]
+                    if !wanted && book != 11 {
+                        skip_codes(main, mut pos, book - 1, width / SPECTRAL_DIMENSIONS[book - 1])
+                    } else if book == 11 {
+                        read_escaped(main, mut pos, wanted, scale, mut lines, at, width)?
+                    } else if SPECTRAL_DIMENSIONS[book - 1] == 4 {
+                        read_codes(main, mut pos, book - 1, 4, scale, mut lines, at, width)
+                    } else {
+                        read_codes(main, mut pos, book - 1, 2, scale, mut lines, at, width)
+                    }
+                    if pos > end { fail Corrupt {} }
+                }
+            }
+        }
+        first_window += c.group_sizes[group]
+    }
+    for i in 0..c.pulses {
+        let at = c.pulse_at[i]
+        if at >= needed || at >= covered { continue }
+        let band = 0u64
+        while c.edge(rate_index, band + 1) <= at { band += 1 }
+        let scale = c.scales[band]
+        if c.books[band] >= NOISE || scale == 0.0 { continue }
+        // Add to the magnitude before it was raised to 4/3.
+        let x = (lines[at] / scale).to_f64()
+        let magnitude = std.f64.sqrt(std.f64.sqrt(x.abs() * x.abs() * x.abs())) + c.pulse_height[i].to_f64()
+        let raised = (magnitude * std.f64.cbrt(magnitude)).to_f32() * scale
+        // A pulse on a zero is negative.
+        lines[at] = if x > 0.0 { raised } else { -raised }
+    }
+}
+
+/// The table entry for the code at the top of `word`.
+@inline(always)
+@overflow(wrap)
+priv fn spectral_entry(root: u64, word: u64) -> u32 {
+    let entry = SPECTRAL.entries[root + (word >> 54)]
+    if entry >= SPECTRAL_NODE { entry = SPECTRAL.entries[(entry ^ SPECTRAL_NODE).to_u64() + ((word >> 45) & 511)] }
+    entry
+}
+
+/// `x` with the sign in the top bit of `sign`.
+@inline(always)
+priv fn with_sign(x: f32, sign: u64) -> f32 { std.f32.from_bits(x.to_bits() ^ ((sign >> 32).to_u32() & 0x8000_0000)) }
+
+/// Read `width` lines coded `dimension` at a time with codebook `book + 1`, one of the first ten. Books with signs
+/// of their own have no sign bits, and so a zero in their place.
+@inline(always)
+@overflow(wrap)
+priv fn read_codes(
+    main: [u8], mut pos: u64, book: u64, dimension: u64, scale: f32, mut lines: [f32], from: u64, width: u64,
+) {
+    let root = SPECTRAL.roots[book].to_u64()
+    let signed = book < 2 || book == 4 || book == 5
+    let at = pos
+    let i = 0u64
+    // Codes and signs take at most twenty bits, so two always fit in a load.
+    while i < width {
+        let word = peek(main, at)
+        let entry = spectral_entry(root, word)
+        let length = ((entry >> 18) & 63).to_u64()
+        store_values(entry, word, signed, dimension, scale, mut lines, from + i)
+        i += dimension
+        if i < width {
+            word = word << length
+            entry = spectral_entry(root, word)
+            length += ((entry >> 18) & 63).to_u64()
+            store_values(entry, word, signed, dimension, scale, mut lines, from + i)
+            i += dimension
+        }
+        at += length
+    }
+    pos = at
+}
+
+/// Pass over `count` codes of codebook `book + 1`, one of the first ten.
+@overflow(wrap)
+priv fn skip_codes(main: [u8], mut pos: u64, book: u64, count: u64) {
+    let root = SPECTRAL.roots[book].to_u64()
+    let at = pos
+    let left = count
+    // Except for one book, a code and its signs take at most nineteen bits.
+    if book != 2 {
+        while left >= 3 {
+            let word = peek(main, at)
+            let used = 0u64
+            for _ in 0..3 {
+                let length = ((spectral_entry(root, word) >> 18) & 63).to_u64()
+                word = word << length
+                used += length
+            }
+            at += used
+            left -= 3
+        }
+    }
+    while left > 0 {
+        at += ((spectral_entry(root, peek(main, at)) >> 18) & 63).to_u64()
+        left -= 1
+    }
+    pos = at
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_values(entry: u32, word: u64, signed: bool, dimension: u64, scale: f32, mut lines: [f32], at: u64) {
+    let values = SPECTRAL.values[(entry & 4095).to_u64()]
+    if signed {
+        for j in 0..dimension { lines[at + j] = values[j] * scale }
+        return
+    }
+    // One sign bit for each value that is not zero.
+    let signs = word << ((entry >> 12) & 63).to_u64()
+    for j in 0..dimension {
+        lines[at + j] = with_sign(values[j] * scale, signs)
+        signs = signs << (if values[j] != 0.0 { 1 } else { 0 })
+    }
+}
+
+/// Codebook 11: pairs, where 16 stands for a longer number that follows the signs.
+@overflow(wrap)
+priv fn read_escaped(
+    main: [u8], mut pos: u64, wanted: bool, scale: f32, mut lines: [f32], from: u64, width: u64,
+) fails { Corrupt } {
+    let root = SPECTRAL.roots[10].to_u64()
+    let at = pos
+    let i = 0u64
+    while i < width {
+        // A code, two signs and two escapes take at most 12 + 2 + 2 * 21 = 56 bits.
+        let word = peek(main, at)
+        let entry = spectral_entry(root, word)
+        let length = ((entry >> 18) & 63).to_u64()
+        let escapes = (entry >> 24).to_u64()
+        if escapes == 0 {
+            if wanted { store_values(entry, word, false, 2, scale, mut lines, from + i) }
+            // Without escapes, two take at most 28 bits.
+            let next = word << length
+            let after = spectral_entry(root, next)
+            if (after >> 24) == 0 && i + 2 < width {
+                i += 2
+                if wanted { store_values(after, next, false, 2, scale, mut lines, from + i) }
+                length += ((after >> 18) & 63).to_u64()
+            }
+        } else {
+            let signs = word << ((entry >> 12) & 63).to_u64()
+            let rest = word << length
+            let index = (entry & 4095).to_u64()
+            let digits: [u64; 2] = [(index - ESCAPED_FROM) / 17, (index - ESCAPED_FROM) % 17]
+            for j in 0..2 {
+                let value = SPECTRAL.values[index][j]
+                if digits[j] == 16 {
+                    // `n` ones, a zero, and `n + 4` bits below an implied one.
+                    let ones = (~rest).leading_zeros()
+                    if ones > 8 { fail Corrupt {} }
+                    let bits = ones + 4
+                    value = POW43[(1u64 << bits) + ((rest << (ones + 1)) >> (64 - bits))]
+                    rest = rest << (ones + 1 + bits)
+                    length += ones + 1 + bits
+                }
+                if wanted { lines[from + i + j] = with_sign(value * scale, signs) }
+                signs = signs << (if digits[j] != 0 { 1 } else { 0 })
+            }
+        }
+        at += length
+        i += 2
+    }
+    pos = at
+}
+
+/// Where the values of codebook 11 start.
+priv const ESCAPED_FROM: u64 = 6 * 81 + 2 * 64 + 2 * 169
+
+priv fn AacDecoder.decode_single(mut d: AacDecoder, mut pos: u64, end: u64, for_audio: bool) fails { Corrupt } {
+    read_channel(d.packet, mut pos, end, d.rate_index, false, mut d.first)?
+    let useful = d.useful_lines(d.first)
+    let needed = d.first.lines_needed(useful)
+    read_spectrum(d.packet, mut pos, end, d.rate_index, d.first, needed, for_audio, mut d.noise, mut d.first_lines)?
+    if !for_audio { return }
+    d.first.shape(needed, mut d.first_lines)
+    render(mut d.renderer, d.first, d.first_lines, d.frame)
+}
+
+/// How many lines of each window matter to the renderer.
+priv fn AacDecoder.useful_lines(d: AacDecoder, c: AacChannel) -> u64 {
+    if c.sequence == SHORT { d.renderer.short_bins } else { d.renderer.long_bins }
+}
+
+priv fn AacDecoder.decode_pair(mut d: AacDecoder, mut pos: u64, end: u64, for_audio: bool) fails { Corrupt } {
+    let shared = take_bits(d.packet, mut pos, 1) == 1
+    let mask: [bool; 128] = [false; 128]
+    let mask_kind = 0u64
+    if shared {
+        read_window_info(d.packet, mut pos, d.rate_index, mut d.first)?
+        d.second.kaiser_before = d.second.kaiser
+        d.second.kaiser = d.first.kaiser
+        d.second.sequence = d.first.sequence
+        d.second.bands = d.first.bands
+        d.second.groups = d.first.groups
+        d.second.group_sizes = d.first.group_sizes
+        mask_kind = take_bits(d.packet, mut pos, 2)
+        if mask_kind == 3 { fail Corrupt {} }
+        for i in 0..d.first.groups * d.first.bands {
+            mask[i] = mask_kind == 2 || (mask_kind == 1 && take_bits(d.packet, mut pos, 1) == 1)
+        }
+    }
+    read_channel(d.packet, mut pos, end, d.rate_index, shared, mut d.first)?
+    let first_useful = d.useful_lines(d.first)
+    let first_needed = d.first.lines_needed(first_useful)
+    let spectrum_at = pos
+    let noise_before = d.noise
+    read_spectrum(d.packet, mut pos, end, d.rate_index, d.first, first_needed, false, mut d.noise, mut d.first_lines)?
+    read_channel(d.packet, mut pos, end, d.rate_index, shared, mut d.second)?
+    let useful = d.useful_lines(d.second)
+    let needed = d.second.lines_needed(useful)
+    if shared && needed != first_needed {
+        // Stereo tools combine the channels line by line, so both have to go equally far.
+        if needed > first_needed {
+            let again = spectrum_at
+            let noise = noise_before
+            read_spectrum(d.packet, mut again, end, d.rate_index, d.first, needed, false, mut noise, mut d.first_lines)?
+        } else {
+            needed = first_needed
+        }
+        first_needed = needed
+    }
+    read_spectrum(d.packet, mut pos, end, d.rate_index, d.second, needed, for_audio, mut d.noise, mut d.second_lines)?
+    if !for_audio { return }
+
+    let shaped = d.first.is_shaped(first_useful) || d.second.is_shaped(useful)
+    let alike = d.first.sequence == d.second.sequence && d.first.kaiser == d.second.kaiser
+        && d.first.kaiser_before == d.second.kaiser_before
+    if shared { d.combine(mask, needed, !shaped && alike) }
+    if shaped || !alike {
+        d.first.shape(first_needed, mut d.first_lines)
+        d.second.shape(needed, mut d.second_lines)
+    }
+    if alike {
+        if shaped || !shared { for i in 0..1024 { d.first_lines[i] = (d.first_lines[i] + d.second_lines[i]) * 0.5 } }
+        render(mut d.renderer, d.first, d.first_lines, d.frame)
+    } else {
+        for i in 0..1024 {
+            d.first_lines[i] = d.first_lines[i] * 0.5
+            d.second_lines[i] = d.second_lines[i] * 0.5
+        }
+        render(mut d.renderer, d.first, d.first_lines, d.frame)
+        render(mut d.renderer, d.second, d.second_lines, d.frame)
+    }
+}
+
+/// Undo mid/side and intensity stereo. If only the average matters, leave it in `first_lines`: for mid/side bands it
+/// already is there.
+@overflow(wrap)
+priv fn AacDecoder.combine(mut d: AacDecoder, mask: [bool; 128], needed: u64, average: bool) {
+    let first_window = 0u64
+    for group in 0..d.first.groups {
+        for band in 0..d.first.bands {
+            let from = d.first.edge(d.rate_index, band)
+            if from >= needed { break }
+            let width = d.first.edge(d.rate_index, band + 1) - from
+            let index = group * d.first.bands + band
+            let left_book = d.first.books[index]
+            let right_book = d.second.books[index]
+            let panned = right_book >= INTENSITY_NEGATIVE
+            let rotated = mask[index] && left_book < NOISE && right_book < NOISE
+            if average && rotated { continue }
+            // The mask flips the sign of a panned band.
+            let negative = (right_book == INTENSITY_NEGATIVE) != mask[index]
+            let pan = if negative { -d.second.scales[index] } else { d.second.scales[index] }
+            for window in first_window..first_window + d.first.group_sizes[group] {
+                let at = window * 128 + from
+                for i in at..at + width {
+                    let a = d.first_lines[i]
+                    let b = if panned { a * pan } else { d.second_lines[i] }
+                    if average {
+                        d.first_lines[i] = (a + b) * 0.5
+                    } else if rotated {
+                        d.first_lines[i] = a + b
+                        d.second_lines[i] = a - b
+                    } else {
+                        d.second_lines[i] = b
+                    }
+                }
+            }
+        }
+        first_window += d.first.group_sizes[group]
+    }
+}
+
+/// The windows of frame `frame`. Slopes 0 and 1 are the long sine and Kaiser-Bessel ones, 2 and 3 the short.
+priv fn render(mut r: BlockRenderer, c: AacChannel, lines: [f32], frame: u64) {
+    let start = frame * 1024
+    let shape: u64 = if c.kaiser { 1 } else { 0 }
+    let shape_before: u64 = if c.kaiser_before { 1 } else { 0 }
+    match c.sequence {
+        0 => r.add_long(lines, start, shape_before, shape),
+        1 => r.add_long(lines, start, shape_before, 2 + shape),
+        3 => r.add_long(lines, start, 2 + shape_before, shape),
+        _ => for i in 0..8 {
+            let rise = 2 + (if i == 0 { shape_before } else { shape })
+            r.add_short(lines[i * 128..i * 128 + 128], start + 448 + i * 128, rise, 2 + shape)
+        },
+    }
+}

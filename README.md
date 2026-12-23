@@ -15,11 +15,12 @@ Fingerprinting one track (the first 120 seconds, `fpcalc`'s default), compared w
 
 | Format | Files | Bloodprint | fpcalc 1.6.2 | |
 |---|---|---|---|---|
-| MP3, 320 kbit/s | 10 | 17.5 ms | 86.1 ms | 4.9× |
-| MP3, VBR | 5 | 14.9 ms | 74.2 ms | 5.0× |
-| FLAC | 13 | 34.7 ms | 94.6 ms | 2.7× |
-| Ogg, via the original `fpcalc` | 1 | 63 ms | 63 ms | 1× |
-| Ogg, via `ffmpeg` | 3 | 111 ms | 66 ms | 0.6× |
+| MP3, 320 kbit/s | 10 | 17.2 ms | 86.2 ms | 5.0× |
+| MP3, VBR | 5 | 14.0 ms | 75.8 ms | 5.4× |
+| FLAC | 13 | 34.5 ms | 94.7 ms | 2.7× |
+| AAC, 192 kbit/s | 7 | 24.4 ms | 57.4 ms | 2.4× |
+| AAC, 256 kbit/s | 6 | 23.9 ms | 62.5 ms | 2.6× |
+| Ogg Vorbis | 15 | 23.7 ms | 58.5 ms | 2.5× |
 
 `fpcalc` spends nine tenths of its time decoding audio, most of which the fingerprint then ignores: it only
 looks at frequencies up to 3520 Hz, in mono. Bloodprint's decoders produce just that.
@@ -28,35 +29,38 @@ looks at frequencies up to 3520 Hz, in mono. Bloodprint's decoders produce just 
   transformed, channels are mixed before the transforms, and the side channel of mid/side frames is skipped.
   At 44.1 kHz the filter bank and the resampler are merged into one filter that goes from subbands straight to
   11025 Hz (`src/mp3_direct.blood`).
+- **AAC and Vorbis**: every coefficient has to be unpacked to find the next one, but only those below 3800 Hz are
+  used. The inverse MDCT computes every fourth output sample (at 44.1 kHz), which leaves a transform a quarter of
+  the size, and does eight blocks at a time (`src/mdct.blood`).
 - **FLAC**: the side channel of mid/side frames is skipped by scanning for the next frame.
 - **Fingerprint**: eight frames at a time go through the FFT, one per SIMD lane.
 
-Only decoding by these native decoders is faster. Formats that go through a helper take as long as the helper does.
+Other formats go through a helper (see below) and take as long as the helper does.
 
 | | Bloodprint | fpcalc 1.6.2 |
 |---|---|---|
-| Binary, Linux x86-64 | 0.95 MB, needs glibc | 5.4 MB, static |
-| Binary, Linux arm64 | 0.92 MB, needs glibc | 2.8 MB |
-| Memory it allocates | 0.7 MB | 1.5 to 2 MB |
-| Peak resident memory | 5 to 26 MB | 5 to 6 MB |
+| Binary, Linux x86-64 | 1.4 MB, needs glibc | 5.4 MB, static |
+| Binary, Linux arm64 | 1.4 MB, needs glibc | 2.8 MB |
+| Memory it allocates | 0.7 to 1.2 MB | 1.5 to 5 MB |
+| Peak resident memory | 4 to 26 MB | 4 to 9 MB |
 
-The peak is higher because the input file is mapped into memory instead of read through a buffer. Those pages belong
+The peak can be higher because the input file is mapped into memory instead of read through a buffer. Those pages belong
 to the system's file cache, which can take them back at any time.
 
 ## Accuracy
 
 Fingerprints are equivalent to those of `fpcalc`, but not always bit for bit: skipping the parts of the audio that
 fingerprints ignore changes the rounding. Official releases differ from each other too. Compared with `fpcalc` 1.6.0
-over 38 MP3 and FLAC files, with about 30,000 fingerprint bits each:
+over 67 files (25 MP3, 13 FLAC, 15 Ogg Vorbis, 14 AAC), with about 30,000 fingerprint bits each:
 
 | | Identical fingerprints | Differing bits | Worst file | Different durations |
 |---|---|---|---|---|
-| fpcalc 1.6.2 | 38 of 38 | 0 | 0 | 0 |
-| fpcalc 1.5.1 | 31 of 38 | 0.0013% | 0.020% | 17 |
-| **Bloodprint** | 27 of 38 | 0.0024% | 0.023% | 0 |
-| fpcalc 1.4.3 | 12 of 38 | 0.0062% | 0.020% | 17 |
+| fpcalc 1.6.2 | 67 of 67 | 0 | 0 | 0 |
+| fpcalc 1.5.1 | 60 of 67 | 0.0007% | 0.020% | 17 |
+| **Bloodprint** | 42 of 67 | 0.0031% | 0.023% | 0 |
+| fpcalc 1.4.3 | 41 of 67 | 0.0035% | 0.020% | 17 |
 
-16 Ogg and M4A files, decoded by `ffmpeg`, gave identical fingerprints.
+HE-AAC differs more, by about 0.04%: only its core, which holds the lower half of the spectrum, is decoded.
 
 So do not expect equal strings from two versions; compare fingerprints by their differing bits. For scale,
 Chromaprint's own matcher accepts items that differ in up to 10 of 32 bits.
@@ -65,15 +69,18 @@ Chromaprint's own matcher accepts items that differ in up to 10 of 32 bits.
 
 `blood test` covers 86 of the 111 unit tests in Chromaprint's repository, with upstream's expected values. The other 25
 test code that has no counterpart here (helpers of the standard library, null pointers, configurable filters that
-nothing configures, and chroma interpolation and resampling, which no algorithm uses). Further tests check the MP3 and
-FLAC decoders, the command line, and that corrupt files do no harm. One needs `ffmpeg` and is skipped without it.
+nothing configures, and chroma interpolation and resampling, which no algorithm uses). Further tests check the
+decoders, the command line, and that corrupt files do no harm. One needs `ffmpeg` and is skipped without it.
 
 ## Differences from fpcalc
 
-- MP3, FLAC (up to 24 bits, mono or stereo) and WAV are decoded natively. **Other formats** need a helper: the
-  original `fpcalc`, if the environment variable `FPCALC_FALLBACK` holds its path, or else `ffmpeg` from `PATH`.
+- MP3, FLAC (up to 24 bits), AAC (LC and HE-AAC, in MP4/M4A or raw ADTS), Ogg Vorbis and WAV are decoded natively, in
+  mono or stereo. **Everything else** needs a helper: the original `fpcalc`, if the environment variable
+  `FPCALC_FALLBACK` holds its path, or else `ffmpeg` from `PATH`. That includes Opus, ALAC, WMA and surround sound, and
+  the rare kinds of files that the native decoders decline: HE-AAC v2 and mono HE-AAC, AAC Main and xHE-AAC, fragmented
+  MP4, several songs joined into one Ogg file, and Vorbis from before 2002 (floor type 0).
 - Damaged MP3 and FLAC frames are skipped. `fpcalc` stops at the first one with an error.
-- The duration of a VBR MP3 without a Xing header is counted, not estimated.
+- The durations of raw AAC files, and of VBR MP3s without a Xing header, are counted, not estimated.
 - `-version` reports 1.6.2, the version it is compatible with, followed by its own.
 
 ## Build
