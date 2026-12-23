@@ -63,6 +63,9 @@ over 67 files (25 MP3, 13 FLAC, 15 Ogg Vorbis, 14 AAC), with about 30,000 finger
 
 HE-AAC differs more, by about 0.04%: only its core, which holds the lower half of the spectrum, is decoded.
 
+AcoustID does not mind: for the eight recordings that differed most from `fpcalc` 1.6.2, it found the same tracks, with
+scores that changed by 0.0002 at most.
+
 So do not expect equal strings from two versions; compare fingerprints by their differing bits. For scale,
 Chromaprint's own matcher accepts items that differ in up to 10 of 32 bits.
 
@@ -118,7 +121,7 @@ The scripts in `tools` compare builds with the official `fpcalc` 1.6.2. They nee
 | `bench.py`, `memory.py` | Time and memory; run nothing else meanwhile |
 | `acoustid.py` | Whether AcoustID finds the same recordings. Uses their free service sparingly; not for CI |
 
-CI runs the tests and all but the last three rows on x86-64 and arm64.
+CI runs the tests and all but the last two rows on x86-64 and arm64.
 
 ## Library
 
