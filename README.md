@@ -15,12 +15,13 @@ Fingerprinting one track (the first 120 seconds, `fpcalc`'s default), compared w
 
 | Format | Files | Bloodprint | fpcalc 1.6.2 | |
 |---|---|---|---|---|
-| MP3, 320 kbit/s | 10 | 17.2 ms | 86.2 ms | 5.0× |
-| MP3, VBR | 5 | 14.0 ms | 75.8 ms | 5.4× |
-| FLAC | 13 | 34.5 ms | 94.7 ms | 2.7× |
-| AAC, 192 kbit/s | 7 | 24.4 ms | 57.4 ms | 2.4× |
-| AAC, 256 kbit/s | 6 | 23.9 ms | 62.5 ms | 2.6× |
-| Ogg Vorbis | 15 | 23.7 ms | 58.5 ms | 2.5× |
+| MP3, 320 kbit/s | 10 | 18.3 ms | 88.1 ms | 4.8× |
+| MP3, VBR | 5 | 15.1 ms | 76.1 ms | 5.0× |
+| FLAC | 13 | 32.6 ms | 95.6 ms | 2.9× |
+| AAC, 192 kbit/s | 7 | 24.3 ms | 58.9 ms | 2.4× |
+| AAC, 256 kbit/s | 6 | 24.3 ms | 63.6 ms | 2.6× |
+| Ogg Vorbis | 15 | 23.8 ms | 60.2 ms | 2.5× |
+| Already decoded, 11025 Hz mono | 1 | 3.9 ms | 8.3 ms | 2.1× |
 
 `fpcalc` spends nine tenths of its time decoding audio, most of which the fingerprint then ignores: it only
 looks at frequencies up to 3520 Hz, in mono. Bloodprint's decoders produce just that.

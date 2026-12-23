@@ -180,16 +180,24 @@ priv fn FlacDecoder.mix(d: FlacDecoder, f: FlacFrame, mut out: Vec<f32>) {
     let whole = 1.0f32 / (1u32 << (f.bits - 1).to_u32()).to_f32()
     let half = whole * 0.5
     let a: [i32] = d.left[0..n]
-    out.reserve(n)
-    if f.assignment == 0 || f.assignment == 10 {
-        for x in a { out.push(x.to_f32() * whole) }
-        return
-    }
-    let b: [i32] = d.right[0..n]
-    match f.assignment {
-        8 => for i in 0..n { out.push((2 * a[i] - b[i]).to_f32() * half) },
-        9 => for i in 0..n { out.push((a[i] + 2 * b[i]).to_f32() * half) },
-        _ => for i in 0..n { out.push((a[i] + b[i]).to_f32() * half) },
+    let b: [i32] = d.right[0..std.num.min(n, d.right.len())]
+    let block: [f32; 128] = [0.0; 128]
+    let at = 0u64
+    while at < n {
+        let count = std.num.min(n - at, 128)
+        let x = a[at..at + count]
+        if f.assignment == 0 || f.assignment == 10 {
+            for i in 0..count { block[i] = x[i].to_f32() * whole }
+        } else {
+            let y = b[at..at + count]
+            match f.assignment {
+                8 => for i in 0..count { block[i] = (2 * x[i] - y[i]).to_f32() * half },
+                9 => for i in 0..count { block[i] = (x[i] + 2 * y[i]).to_f32() * half },
+                _ => for i in 0..count { block[i] = (x[i] + y[i]).to_f32() * half },
+            }
+        }
+        append_slice(mut out, block[0..count])
+        at += count
     }
 }
 

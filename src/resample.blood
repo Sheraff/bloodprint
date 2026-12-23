@@ -48,6 +48,13 @@ priv fn cut<T: std.Copy>(mut v: Vec<T>, from: u64, to: u64) {
     v.truncate(from + rest)
 }
 
+/// Copy all of `items` to the end of `v` in one go.
+@inline
+fn append_slice<T: std.Copy>(mut v: Vec<T>, items: [T]) {
+    v.items.reserve(items.len())
+    v.items.copy_from_slice(v.len(), items, 0, items.len())
+}
+
 priv const BLOCK: u64 = 32768
 priv const PHASES_16: i64 = 256
 
@@ -173,6 +180,10 @@ fn Mixer.push(mut m: Mixer, samples: [i16], mut out: Vec<i16>) {
 @overflow(wrap)
 priv fn Mixer.push_frames(mut m: Mixer, samples: [i16], mut out: Vec<i16>) {
     let channels = m.channels
+    if channels == 1 && m.filter.taps == 0 {
+        append_slice(mut out, samples)
+        return
+    }
     let frames = samples.len() / channels
     let at = 0u64
     while at < frames {
@@ -313,13 +324,12 @@ priv fn quarter(x: [f32], h: [f32]) -> [f32; 128] {
     out
 }
 
-/// Round to the nearest 16-bit sample, ties to even. Between `2^23` and `2^24` floats are whole numbers,
-/// so adding `1.5 * 2^23` makes the hardware round; `std.f32.round_ties_even` branches on the value
-/// instead, which mispredicts on every other sample of music.
+/// Round to the nearest 16-bit sample, ties to even. Between `2^23` and `2^24` floats are whole numbers, so
+/// adding `1.5 * 2^23` makes the hardware round, and leaves the result in the lowest bits.
 @inline(always)
 priv fn to_pcm16(x: f32) -> i16 {
     let scaled = std.f32.clamp(x * 32768.0, -32768.0, 32767.0)
-    (scaled + 12582912.0 - 12582912.0).to_i16()
+    (scaled + 12582912.0).to_bits().to_i16()
 }
 
 @overflow(wrap)
@@ -327,14 +337,12 @@ priv fn append_pcm16(samples: [f32], mut out: Vec<i16>) {
     let block: [i16; 128] = [0; 128]
     let at = 0u64
     let n = samples.len()
-    out.reserve(n)
-    while at + 128 <= n {
-        let part = samples[at..at + 128]
-        for i in 0..128 { block[i] = to_pcm16(part[i]) }
-        for x in block { out.push(x) }
+    while at < n {
+        let part = samples[at..std.num.min(at + 128, n)]
+        for i in 0..part.len() { block[i] = to_pcm16(part[i]) }
+        append_slice(mut out, block[0..part.len()])
         at += 128
     }
-    for x in samples[at..n] { out.push(to_pcm16(x)) }
 }
 
 /// Resample as much of `input` as possible. Decoders append to `input` directly, which saves a copy.
@@ -382,26 +390,43 @@ priv fn Downsampler.run(mut d: Downsampler, mut out: Vec<i16>) {
             at += 4 * QUARTER_OUTPUT
         }
     }
-    while at + d.taps <= end {
-        let x = input[at..at + d.stride]
-        let row = d.phase * d.stride
-        let value = dot(x, bank[row..row + d.stride])
-        if d.part != 0 {
-            let next = dot(x, bank[row + d.stride..row + 2 * d.stride])
-            value += (next - value) * (d.frac.to_f32() / d.den.to_f32())
+    let (taps, stride, phases, part, den) = (d.taps, d.stride, d.phases, d.part, d.den)
+    // How far one output advances, in whole input samples and phases.
+    let skip = d.whole / phases
+    let turn = d.whole % phases
+    let phase = d.phase
+    let frac = d.frac
+    let block: [f32; 128] = [0.0; 128]
+    let filled = 0u64
+    while at + taps <= end {
+        let x = input[at..at + stride]
+        let row = phase * stride
+        let value = dot(x, bank[row..row + stride])
+        if part != 0 {
+            let next = dot(x, bank[row + stride..row + 2 * stride])
+            value += (next - value) * (frac.to_f32() / den.to_f32())
         }
-        out.push(to_pcm16(value))
-        d.frac += d.part
-        d.phase += d.whole
-        if d.frac >= d.den {
-            d.frac -= d.den
-            d.phase += 1
+        block[filled] = value
+        filled += 1
+        if filled == 128 {
+            append_pcm16(block, mut out)
+            filled = 0
         }
-        while d.phase >= d.phases {
-            d.phase -= d.phases
+        at += skip
+        phase += turn
+        frac += part
+        if frac >= den {
+            frac -= den
+            phase += 1
+        }
+        if phase >= phases {
+            phase -= phases
             at += 1
         }
     }
+    append_pcm16(block[0..filled], mut out)
+    d.phase = phase
+    d.frac = frac
     d.input.truncate(end)
     let used = std.num.min(at, end)
     cut(mut d.input, 0, used)

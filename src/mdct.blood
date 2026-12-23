@@ -216,8 +216,7 @@ priv fn BlockRenderer.emit(mut r: BlockRenderer, mut out: Vec<f32>) {
     let count = r.frontier / r.step - r.origin
     if count == 0 { return }
     let _ = r.reach(r.origin * r.step, count)
-    out.reserve(count)
-    for x in r.timeline.view_of()[0..count] { out.push(x) }
+    append_slice(mut out, r.timeline.view_of()[0..count])
     cut(mut r.timeline, 0, count)
     r.origin += count
 }

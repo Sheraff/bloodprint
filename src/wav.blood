@@ -88,16 +88,42 @@ priv fn sample(data: [u8], at: u64, encoding: Encoding) -> f32 {
     }
 }
 
+/// Append `data`, whole frames of one or two channels, mixed to mono.
+@inline(always)
+@overflow(wrap)
+priv fn mix_pcm(data: [u8], encoding: Encoding, channels: u64, mut out: Vec<f32>) {
+    let width = encoding.width()
+    let count = data.len() / (width * channels)
+    let block: [f32; 128] = [0.0; 128]
+    let done = 0u64
+    while done < count {
+        let n = std.num.min(count - done, 128)
+        if channels == 1 {
+            for i in 0..n { block[i] = sample(data, (done + i) * width, encoding) }
+        } else {
+            for i in 0..n {
+                let at = (done + i) * 2 * width
+                block[i] = (sample(data, at, encoding) + sample(data, at + width, encoding)) * 0.5
+            }
+        }
+        append_slice(mut out, block[0..n])
+        done += n
+    }
+}
+
 /// Append the next few thousand samples to `out`; `false` at the end.
 pub fn PcmDecoder.next(mut d: PcmDecoder, data: [u8], mut out: Vec<f32>) -> bool {
     if d.at >= d.end { return false }
     let frame = d.width * d.channels
     let count = std.num.min((d.end - d.at) / frame, 4096)
-    out.reserve(count)
-    for i in 0..count {
-        let at = d.at + i * frame
-        let left = sample(data, at, d.encoding)
-        out.push(if d.channels == 1 { left } else { (left + sample(data, at + d.width, d.encoding)) * 0.5 })
+    let part = data[d.at..d.at + count * frame]
+    // Each arm is compiled for its encoding.
+    match d.encoding {
+        .U8 => mix_pcm(part, .U8, d.channels, mut out),
+        .S16 => mix_pcm(part, .S16, d.channels, mut out),
+        .S24 => mix_pcm(part, .S24, d.channels, mut out),
+        .S32 => mix_pcm(part, .S32, d.channels, mut out),
+        .F32 => mix_pcm(part, .F32, d.channels, mut out),
     }
     d.at += count * frame
     true
