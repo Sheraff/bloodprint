@@ -1,0 +1,92 @@
+namespace bloodprint
+
+priv const SAMPLE_TEXT: str = "AQAAEwkjrUmSJQpUHflR9mjSJMdZpcO_Imdw9dCO9Clu4_wQPvhCB01w6xAtXNcAp5RASgDBhDSCGGIAcwA"
+
+priv fn text_of(data: [u8]) -> str fails { std.Malformed } { base64_encode(data).to_str()? }
+
+test "base64 matches upstream vectors" {
+    assert text_of("x")? == "eA"
+    assert text_of("xx")? == "eHg"
+    assert text_of("xxx")? == "eHh4"
+    assert text_of("xxxx")? == "eHh4eA"
+    assert text_of([0xff, 0xee])? == "_-4"
+    let back: Vec<u8> = [0xff, 0xee]
+    assert base64_decode("_-4") == back
+    assert text_of(base64_decode(SAMPLE_TEXT))? == SAMPLE_TEXT
+}
+
+priv fn check_round_trip(items: Vec<u32>, packed: Vec<u8>) fails { CodecError } {
+    assert compress(items, packed[0])? == packed
+    let back = decompress(packed)?
+    assert back.items == items
+    assert back.algorithm == packed[0]
+}
+
+test "compress and decompress match upstream vectors" {
+    check_round_trip([1], [0, 0, 0, 1, 1])?
+    check_round_trip([7], [0, 0, 0, 1, 73, 0])?
+    check_round_trip([1u32 << 6], [0, 0, 0, 1, 7, 0])?
+    check_round_trip([1u32 << 8], [0, 0, 0, 1, 7, 2])?
+    check_round_trip([1, 0], [0, 0, 0, 2, 65, 0])?
+    check_round_trip([1, 1], [0, 0, 0, 2, 1, 0])?
+    check_round_trip([1, 0], [55, 0, 0, 2, 65, 0])?
+    check_round_trip([], [1, 0, 0, 0])?
+    let nothing: Vec<u32> = []
+    assert decompress([1, 0, 0, 0, 182, 109, 3, 0])?.items == nothing
+    let six: Vec<u32> = [64]
+    assert decompress([0, 0, 0, 1, 7, 0, 255, 255, 255, 255])?.items == six
+}
+
+test "decompress reads a real fingerprint" {
+    let data = base64_decode(SAMPLE_TEXT)
+    let header = decompress_header(data)?
+    assert header == Header { algorithm: 1, items: 19 }
+    let want: Vec<i64> = [
+        -587455133, -591649759, -574868448, -576973520, -543396544, 1330439488, 1326360000,
+        1326355649, 1191625921, 1192674515, 1194804466, 1195336818, 1165981042, 1165956451,
+        1157441379, 1157441299, 1291679571, 1291673457, 1170079601,
+    ]
+    let items: Vec<u32> = [x.to_u32() for x in want]
+    let decoded = decompress(data)?
+    assert decoded.items == items
+    assert compress(items, 1)? == data
+}
+
+priv fn refusal(data: Vec<u8>) -> Option<CodecError> {
+    let result = try decompress(data)
+    match result { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "decompress refuses what upstream refuses" {
+    assert refusal([0, 255, 255, 255]) == .Some(.Truncated)
+    assert refusal([0, 0, 0]) == .Some(.Truncated)
+    assert refusal([0, 0, 0, 1, 182, 109, 3]) == .Some(.Malformed)
+    assert refusal([0, 0, 0, 1, 7, 26]) == .Some(.Malformed)
+    assert refusal([0, 0, 0, 2, 129, 109, 219, 0]) == .Some(.Malformed)
+    assert refusal([0, 0, 0, 2, 199, 1, 67, 3]) == .Some(.Malformed)
+    assert refusal(base64_decode("null")) == .Some(.Truncated)
+    assert refusal(base64_decode("coustid Fingerprint")) == .Some(.Truncated)
+    let edge: Vec<u32> = [0xA0820820]
+    assert decompress([0, 0, 0, 1, 182, 109, 1])?.items == edge
+}
+
+test "corrupt fingerprints fail or keep their promised length" {
+    let data = base64_decode(SAMPLE_TEXT)
+    let decoded = 0u64
+    for len in 0..data.len() { assert (try decompress(data[0..len])).is_err() }
+    for bit in 0..data.len() * 8 {
+        let bad = data.clone()
+        bad[bit / 8] = bad[bit / 8] ^ (1u8 << (bit % 8).to_u8())
+        let result = try decompress(bad)
+        if result is .Ok(d) {
+            assert d.items.len() == decompress_header(bad)?.items
+            decoded += 1
+        }
+    }
+    assert decoded > 0
+}
+
+test "hash matches upstream vectors" {
+    assert hash([]) == 0
+    assert hash([19681, 22345, 312312, 453425]) == 17249
+}

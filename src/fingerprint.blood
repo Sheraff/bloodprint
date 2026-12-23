@@ -1,0 +1,260 @@
+/// Streaming fingerprints: 16-bit audio in, 32-bit items out.
+namespace bloodprint
+
+priv const ROW_RING: u64 = 32
+
+/// The last `ROW_RING` rows of a summed-area table over the chroma image. Column 0 is always zero, so
+/// `area` needs no special case for the first column. A classifier looks back at most 17 rows.
+struct ChromaImage {
+    rows: u64
+    sums: [[f64; 13]; 32]
+}
+
+fn ChromaImage.new() -> ChromaImage { ChromaImage { rows: 0, sums: [[0.0; 13]; 32] } }
+
+/// Row `rows` holds the sum of image rows `0..rows`, so row 0 is the empty sum.
+@overflow(wrap)
+fn ChromaImage.push(mut image: ChromaImage, row: [f64; 12]) {
+    let above = image.sums[image.rows % ROW_RING]
+    image.rows += 1
+    let sums: [f64; 13] = [0.0; 13]
+    let sum = 0.0
+    for i in 0..12 {
+        sum += row[i]
+        sums[i + 1] = sum + above[i + 1]
+    }
+    image.sums[image.rows % ROW_RING] = sums
+}
+
+@inline(always)
+@overflow(wrap)
+fn ChromaImage.area(image: ChromaImage, r1: u64, c1: u64, r2: u64, c2: u64) -> f64 {
+    let top = image.sums[r1 % ROW_RING]
+    let bottom = image.sums[r2 % ROW_RING]
+    bottom[c2] - top[c2] - bottom[c1] + top[c1]
+}
+
+/// The energies that classifier `c` compares in the window whose first row is `x`.
+@inline
+@overflow(wrap)
+fn ChromaImage.energies(image: ChromaImage, c: Classifier, x: u64) -> (f64, f64) {
+    let y = c.y
+    let xe = x + c.width
+    let ye = y + c.height
+    match c.kind {
+        0 => (image.area(x, y, xe, ye), 0.0f64),
+        1 => {
+            let ym = y + c.height / 2
+            (image.area(x, ym, xe, ye), image.area(x, y, xe, ym))
+        },
+        2 => {
+            let xm = x + c.width / 2
+            (image.area(xm, y, xe, ye), image.area(x, y, xm, ye))
+        },
+        3 => {
+            let xm = x + c.width / 2
+            let ym = y + c.height / 2
+            (
+                image.area(x, ym, xm, ye) + image.area(xm, y, xe, ym),
+                image.area(x, y, xm, ym) + image.area(xm, ym, xe, ye),
+            )
+        },
+        4 => {
+            let y1 = y + c.height / 3
+            let y2 = y + c.height / 3 * 2
+            (image.area(x, y1, xe, y2), image.area(x, y, xe, y1) + image.area(x, y2, xe, ye))
+        },
+        _ => {
+            let x1 = x + c.width / 3
+            let x2 = x + c.width / 3 * 2
+            (image.area(x1, y, x2, ye), image.area(x, y, x1, ye) + image.area(x2, y, xe, ye))
+        },
+    }
+}
+
+/// Two bits, Gray coded: between which thresholds `ln((1 + a) / (1 + b))` falls.
+@inline
+fn Classifier.quantize(c: Classifier, a: f64, b: f64) -> u32 {
+    let value = 1.0 + a
+    let unit = 1.0 + b
+    if value < c.t1 * unit {
+        if value < c.t0 * unit { 0 } else { 1 }
+    } else {
+        if value < c.t2 * unit { 3 } else { 2 }
+    }
+}
+
+/// Everything after the spectrum: smoothing over time, normalizing, and classifying.
+priv struct Classification {
+    recent: [[f64; 12]; 5]
+    seen: u64
+    image: ChromaImage
+}
+
+priv fn Classification.new() -> Classification {
+    Classification { recent: [[0.0; 12]; 5], seen: 0, image: ChromaImage.new() }
+}
+
+@overflow(wrap)
+priv fn Classification.push(mut c: Classification, row: [f64; 12], rules: [Classifier; 16], mut out: Vec<u32>) {
+    c.recent[c.seen % 5] = row
+    c.seen += 1
+    if c.seen < 5 { return }
+    let smooth: [f64; 12] = [0.0; 12]
+    for j in 0..5 {
+        let past = c.recent[(c.seen + j) % 5]
+        for i in 0..12 { smooth[i] += past[i] * CHROMA_FILTER[j] }
+    }
+    normalize(mut smooth)
+    c.image.push(smooth)
+    if c.image.rows < MAX_FILTER_WIDTH { return }
+    let first = c.image.rows - MAX_FILTER_WIDTH
+    let item = 0u32
+    for rule in rules {
+        let (a, b) = c.image.energies(rule, first)
+        item = (item << 2) | rule.quantize(a, b)
+    }
+    out.push(item)
+}
+
+/// Scale to unit length; rows too quiet to mean anything become zero.
+priv fn normalize(mut row: [f64; 12]) {
+    let squares = 0.0
+    for x in row { squares += x * x }
+    let norm = std.f64.sqrt(squares)
+    for i in 0..12 { row[i] = if norm < 0.01 { 0.0 } else { row[i] / norm } }
+}
+
+/// Drops audio until its average level over 55 samples (5 ms) passes a threshold.
+struct SilenceGate {
+    threshold: i32
+    open: bool = false
+    window: [i32; 55] = [0; 55]
+    at: u64 = 0
+    count: i32 = 0
+    sum: i32 = 0
+}
+
+/// How many leading samples of `input` to drop.
+fn SilenceGate.leading_silence(mut g: SilenceGate, input: [i16]) -> u64 {
+    if g.open { return 0 }
+    for i in 0..input.len() {
+        let x = input[i].to_i32()
+        let level = if x < 0 { -x } else { x }
+        g.sum += level - g.window[g.at]
+        g.window[g.at] = level
+        g.at = (g.at + 1) % 55
+        if g.count < 55 { g.count += 1 }
+        if g.sum / g.count > g.threshold {
+            g.open = true
+            return i
+        }
+    }
+    input.len()
+}
+
+@derive(Copy, Eq, Show)
+pub enum FormatError {
+    NoChannels,
+    /// Rates up to 1000 Hz are refused, as upstream does.
+    RateTooLow,
+}
+
+/// Turns a stream of interleaved 16-bit audio into a fingerprint.
+///
+/// ```blood
+/// let f = bloodprint.Fingerprinter.new(.Test2, 44100, 2)?
+/// f.feed(samples)
+/// f.finish()
+/// let text = bloodprint.base64_encode(f.compressed()?)
+/// ```
+pub struct Fingerprinter {
+    priv algorithm: Algorithm
+    priv mixer: Mixer
+    priv gate: SilenceGate
+    /// Mono audio at `SAMPLE_RATE`; everything before `at` has been analysed.
+    priv pending: Vec<i16>
+    priv at: u64
+    priv scratch: Vec<simd<f32, 8>>
+    priv stage: Classification
+    priv items: Vec<u32>
+}
+
+pub fn Fingerprinter.new(algorithm: Algorithm, sample_rate: u64, channels: u64) -> Fingerprinter fails { FormatError } {
+    let gate = match algorithm.silence_threshold() {
+        .Some(threshold) => SilenceGate { threshold },
+        .None => SilenceGate { threshold: 0, open: true },
+    }
+    Fingerprinter {
+        algorithm
+        mixer: Mixer.new(sample_rate, channels, SAMPLE_RATE)?
+        gate
+        pending: Vec.with_capacity<i16>(32768)
+        at: 0
+        scratch: std.Vec.filled(algorithm.frame_size(), std.simd.f32x8.splat(0.0))
+        stage: Classification.new()
+        items: []
+    }
+}
+
+/// Add interleaved samples. Any split of the input gives the same fingerprint, even mid-frame.
+pub fn Fingerprinter.feed(mut f: Fingerprinter, samples: [i16]) {
+    let from = f.pending.len()
+    f.mixer.push(samples, mut f.pending)
+    f.accept(from)
+}
+
+/// Process whatever is buffered. The stream may continue afterwards.
+pub fn Fingerprinter.finish(mut f: Fingerprinter) {
+    let from = f.pending.len()
+    f.mixer.flush(mut f.pending)
+    f.accept(from)
+    f.analyse(1)
+}
+
+/// Samples `pending[from..]` are new: gate them and analyse full batches.
+priv fn Fingerprinter.accept(mut f: Fingerprinter, from: u64) {
+    let drop = f.gate.leading_silence(f.pending[from..f.pending.len()])
+    if drop > 0 { cut(mut f.pending, from, from + drop) }
+    f.analyse(LANES)
+}
+
+/// Analyse frames in batches of up to eight for as long as at least `least` are complete.
+@overflow(wrap)
+priv fn Fingerprinter.analyse(mut f: Fingerprinter, least: u64) {
+    let size = f.algorithm.frame_size()
+    let hop = f.algorithm.hop()
+    loop {
+        let have = f.pending.len() - f.at
+        let frames = if have < size { 0 } else { std.num.min((have - size) / hop + 1, LANES) }
+        if frames < least || frames == 0 { break }
+        let starts: [u64; 8] = [f.at; 8]
+        for lane in 0..frames { starts[lane] = f.at + lane * hop }
+        let rows = chroma_rows(f.pending, starts, size, mut f.scratch)
+        for lane in 0..frames {
+            let row: [f64; 12] = [0.0; 12]
+            for note in 0..12 { row[note] = rows[note].lane(lane).to_f64() }
+            if f.algorithm is .Test1 {
+                f.stage.push(row, CLASSIFIERS_TEST1, mut f.items)
+            } else {
+                f.stage.push(row, CLASSIFIERS_TEST2, mut f.items)
+            }
+        }
+        f.at += frames * hop
+    }
+    // Compacting only once enough has been consumed keeps the copying linear.
+    if f.at >= 16384 && f.at <= f.pending.len() {
+        cut(mut f.pending, 0, f.at)
+        f.at = 0
+    }
+}
+
+/// The items found so far.
+pub fn Fingerprinter.items(f: Fingerprinter) -> view Vec<u32> { f.items }
+
+/// Forget the items but keep the audio context, so that overlapping chunks can follow.
+pub fn Fingerprinter.clear_items(mut f: Fingerprinter) { f.items.clear() }
+
+pub fn Fingerprinter.compressed(f: Fingerprinter) -> Vec<u8> fails { CodecError } {
+    compress(f.items, f.algorithm.id())?
+}

@@ -1,0 +1,409 @@
+/// Sample rate conversion, bit-compatible with the two resamplers Chromaprint uses.
+///
+/// `Mixer` is the 16-bit path inside the library, `Downsampler` the float path that `fpcalc` gets from
+/// FFmpeg's libswresample. Both evaluate one Kaiser-windowed sinc per output sample, picked from a bank
+/// of phases. The algorithms and their rounding derive from FFmpeg (LGPL 2.1 or later), see LICENSE.
+namespace bloodprint
+
+priv const FILTER_SIZE: f64 = 16.0
+priv const CUTOFF: f64 = 0.8
+priv const KAISER_BETA: f64 = 9.0
+
+/// The zeroth-order modified Bessel function of the first kind.
+priv fn bessel_i0(x: f64) -> f64 {
+    let y = x * x / 4.0
+    let sum = 1.0
+    let term = 1.0
+    let i = 1.0
+    loop {
+        term = term * y / (i * i)
+        let next = sum + term
+        if next == sum { return sum }
+        sum = next
+        i += 1.0
+    }
+}
+
+/// Unnormalized filter tap `i` of `taps` for an output `phase` input samples after the center tap.
+priv fn windowed_sinc(i: u64, taps: u64, phase: f64, factor: f64) -> f64 {
+    let center = (taps - 1) / 2
+    let x = std.f64.PI * (i.to_f64() - center.to_f64() - phase) * factor
+    let sinc = if x == 0.0 { 1.0 } else { std.f64.sin(x) / x }
+    let w = 2.0 * x / (factor * taps.to_f64() * std.f64.PI)
+    let inside = 1.0 - w * w
+    sinc * bessel_i0(KAISER_BETA * std.f64.sqrt(if inside > 0.0 { inside } else { 0.0 }))
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+/// Remove `from..to` from `v`, moving the rest down.
+priv fn cut<T: std.Copy>(mut v: Vec<T>, from: u64, to: u64) {
+    let rest = v.len() - to
+    v.copy_within(from, to, rest)
+    v.truncate(from + rest)
+}
+
+priv const BLOCK: u64 = 32768
+priv const PHASES_16: i64 = 256
+
+/// Downmixes interleaved 16-bit audio to mono and resamples it with 16-bit filters.
+struct Mixer {
+    channels: u64
+    /// Samples of a frame the caller split across two calls.
+    partial: Vec<i16>
+    block: Vec<i16>
+    filter: Filter16
+}
+
+priv struct Filter16 {
+    /// Zero when the rates already match.
+    taps: u64
+    bank: Vec<i16>
+    out_rate: i64
+    step: i64
+    /// Position of the next output in 1/256 input samples, relative to the block; `frac` counts
+    /// `1 / out_rate` of that.
+    index: i64
+    frac: i64
+}
+
+fn Mixer.new(rate: u64, channels: u64, out_rate: u64) -> Mixer fails { FormatError } {
+    if channels == 0 { fail .NoChannels }
+    if rate <= 1000 { fail .RateTooLow }
+    Mixer { channels, partial: [], block: Vec.with_capacity<i16>(BLOCK), filter: Filter16.new(rate, out_rate) }
+}
+
+priv fn Filter16.new(rate: u64, out_rate: u64) -> Filter16 {
+    if rate == out_rate { return Filter16 { taps: 0, bank: [], out_rate: 1, step: 1, index: 0, frac: 0 } }
+    let factor = std.num.min(out_rate.to_f64() * CUTOFF / rate.to_f64(), 1.0)
+    let taps = (FILTER_SIZE / factor).ceil().to_u64()
+    let bank = Vec.with_capacity<i16>(taps * 256)
+    let row = std.Vec.filled(taps, 0.0f64)
+    for phase in 0..256 {
+        let norm = 0.0
+        for i in 0..taps {
+            row[i] = windowed_sinc(i, taps, phase.to_f64() / 256.0, factor)
+            norm += row[i]
+        }
+        for i in 0..taps {
+            let scaled = (row[i] * 32768.0 / norm).to_f32().to_f64().round_ties_even()
+            bank.push(std.num.clamp(scaled, -32768.0, 32767.0).to_i16())
+        }
+    }
+    Filter16 {
+        taps
+        bank
+        out_rate: out_rate.to_i64()
+        step: rate.to_i64() * PHASES_16
+        index: -PHASES_16 * ((taps.to_i64() - 1) / 2)
+        frac: 0
+    }
+}
+
+/// The rounded, saturated sum of 16-bit products in Q15.
+@inline
+priv fn q15(sum: i32) -> i16 { std.num.clamp((sum + 16384) >> 15, -32768, 32767).to_i16() }
+
+@overflow(wrap)
+priv fn dot16(x: [i16], h: [i16]) -> i32 {
+    let n = h.len()
+    assert x.len() == n
+    let sum = 0i32
+    for i in 0..n { sum += x[i].to_i32() * h[i].to_i32() }
+    sum
+}
+
+/// Resample `src`, returning how many of its samples are finished with.
+@overflow(wrap)
+priv fn Filter16.run(mut f: Filter16, src: [i16], mut out: Vec<i16>) -> u64 {
+    let n = src.len()
+    let whole = f.step / f.out_rate
+    let part = f.step % f.out_rate
+    for _ in 0..BLOCK {
+        let row = (f.index & (PHASES_16 - 1)).to_u64() * f.taps
+        let h = f.bank[row..row + f.taps]
+        let at = f.index >> 8
+        if at < 0 {
+            // Before the first sample the signal is mirrored.
+            let sum = 0i32
+            for i in 0..f.taps {
+                let from = at + i.to_i64()
+                let from = if from < 0 { -from } else { from }
+                sum += src[from.to_u64() % n].to_i32() * h[i].to_i32()
+            }
+            out.push(q15(sum))
+        } else {
+            let start = at.to_u64()
+            if start + f.taps > n { break }
+            out.push(q15(dot16(src[start..start + f.taps], h)))
+        }
+        f.frac += part
+        f.index += whole
+        if f.frac >= f.out_rate {
+            f.frac -= f.out_rate
+            f.index += 1
+        }
+    }
+    if f.index < 0 { return 0 }
+    let consumed = (f.index >> 8).to_u64()
+    f.index = f.index & (PHASES_16 - 1)
+    consumed
+}
+
+fn Mixer.push(mut m: Mixer, samples: [i16], mut out: Vec<i16>) {
+    let rest = samples
+    if m.partial.len() > 0 {
+        let take = std.num.min(m.channels - m.partial.len(), rest.len())
+        for x in rest[0..take] { m.partial.push(x) }
+        rest = rest[take..rest.len()]
+        if m.partial.len() < m.channels { return }
+        let frame = std.mem.take(mut m.partial)
+        m.push_frames(frame, mut out)
+    }
+    let whole = rest.len() - rest.len() % m.channels
+    m.push_frames(rest[0..whole], mut out)
+    for x in rest[whole..rest.len()] { m.partial.push(x) }
+}
+
+@overflow(wrap)
+priv fn Mixer.push_frames(mut m: Mixer, samples: [i16], mut out: Vec<i16>) {
+    let channels = m.channels
+    let frames = samples.len() / channels
+    let at = 0u64
+    while at < frames {
+        let take = std.num.min(frames - at, BLOCK - m.block.len())
+        for i in at..at + take {
+            m.block.push(if channels == 1 {
+                samples[i]
+            } else {
+                let sum = 0i32
+                for x in samples[i * channels..(i + 1) * channels] { sum += x.to_i32() }
+                (sum / channels.to_i32()).to_i16()
+            })
+        }
+        at += take
+        if m.block.len() == BLOCK { m.flush(mut out) }
+    }
+}
+
+fn Mixer.flush(mut m: Mixer, mut out: Vec<i16>) {
+    if m.block.len() == 0 { return }
+    if m.filter.taps == 0 {
+        out.append_copy(m.block)
+        m.block.clear()
+        return
+    }
+    let consumed = m.filter.run(m.block, mut out)
+    cut(mut m.block, 0, std.num.min(consumed, m.block.len()))
+}
+
+/// Resamples mono float audio to 16 bits the way `fpcalc` sets up libswresample: 16-tap Kaiser sinc
+/// (scaled by the rate ratio), cutoff 0.8, linear interpolation between phases when they do not
+/// line up with the output rate.
+pub struct Downsampler {
+    /// Zero when the rates match and samples are only rounded.
+    priv taps: u64
+    /// `phases + 1` rows of `stride` floats; the extra row is the first one an input sample later.
+    priv bank: Vec<f32>
+    priv stride: u64
+    priv phases: u64
+    priv whole: u64
+    priv part: u64
+    priv den: u64
+    priv phase: u64
+    priv frac: u64
+    /// Mono audio at the input rate, waiting to be resampled.
+    pub input: Vec<f32>
+    priv at: u64
+    priv started: bool
+}
+
+/// Whether audio really comes at this rate. The filter grows with it, so a corrupt header must not get to
+/// choose one with millions of taps.
+fn plausible_rate(rate: u64) -> bool { rate > 1000 && rate <= 768000 }
+
+pub fn Downsampler.new(rate: u64, out_rate: u64) -> Downsampler {
+    let d = Downsampler {
+        taps: 0, bank: [], stride: 0, phases: 1, whole: 0, part: 0, den: 1, phase: 0, frac: 0,
+        input: [], at: 0, started: false,
+    }
+    if rate == out_rate { return d }
+    let factor = std.num.min(out_rate.to_f64() * CUTOFF / rate.to_f64(), 1.0)
+    let taps = (FILTER_SIZE / factor).ceil().to_u64()
+    d.taps = taps + taps % 2
+    let exact = out_rate / gcd(out_rate, rate)
+    d.phases = if exact <= 256 { exact } else { 256 }
+    let shared = gcd(out_rate, rate * d.phases)
+    d.den = out_rate / shared
+    let num = rate * d.phases / shared
+    d.whole = num / d.den
+    d.part = num % d.den
+    d.stride = (d.taps + 7) / 8 * 8
+    d.bank = std.Vec.filled((d.phases + 1) * d.stride, 0.0f32)
+    let norm = 0.0
+    for i in 0..d.taps { norm += windowed_sinc(i, d.taps, 0.0, factor) }
+    for phase in 0..d.phases / 2 + 1 {
+        for i in 0..d.taps {
+            let tap = (windowed_sinc(i, d.taps, phase.to_f64() / d.phases.to_f64(), factor) / norm).to_f32()
+            d.bank[phase * d.stride + i] = tap
+            // The bank is symmetric: phase p is phase -p backwards.
+            d.bank[(d.phases - phase) * d.stride + d.taps - 1 - i] = tap
+        }
+    }
+    d
+}
+
+/// The inner product of `h` with the start of `x`; `h.len()` is a multiple of eight.
+@inline(always)
+@overflow(wrap)
+fn dot(x: [f32], h: [f32]) -> f32 {
+    let n = h.len()
+    assert x.len() >= n
+    let a = std.simd.f32x8.splat(0.0)
+    let b = a
+    let c = a
+    let d = a
+    let i = 0u64
+    while i + 32 <= n {
+        a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(h, i), a)
+        b = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i + 8), std.simd.f32x8.load_slice(h, i + 8), b)
+        c = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i + 16), std.simd.f32x8.load_slice(h, i + 16), c)
+        d = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i + 24), std.simd.f32x8.load_slice(h, i + 24), d)
+        i += 32
+    }
+    while i + 8 <= n {
+        a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(h, i), a)
+        i += 8
+    }
+    ((a + b) + (c + d)).reduce_add()
+}
+
+priv const QUARTER_OUTPUT: u64 = 128
+priv const QUARTER_INPUT: u64 = 4 * (QUARTER_OUTPUT + 20)
+
+/// Filter with 80 taps and keep every fourth output.
+///
+/// Splitting the signal and the filter into four phases turns this into plain convolutions, which are
+/// computed for 64 consecutive outputs at a time, so no vector has to be summed across its lanes.
+@overflow(wrap)
+priv fn quarter(x: [f32], h: [f32]) -> [f32; 128] {
+    assert x.len() == QUARTER_INPUT && h.len() == 80
+    let phases: [[f32; 148]; 4] = [[0.0; 148]; 4]
+    for i in 0..148 {
+        for p in 0..4 { phases[p][i] = x[i * 4 + p] }
+    }
+    let out: [f32; 128] = [0.0; 128]
+    for part in 0..2 {
+        let sums: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+        for k in 0..20 {
+            for p in 0..4 {
+                let tap = std.simd.f32x8.splat(h[k * 4 + p])
+                for v in 0..8 {
+                    sums[v] = std.simd.f32x8.fma(std.simd.f32x8.load_slice(phases[p], part * 64 + k + v * 8), tap, sums[v])
+                }
+            }
+        }
+        for v in 0..8 { sums[v].store_slice(mut out, part * 64 + v * 8) }
+    }
+    out
+}
+
+/// Round to the nearest 16-bit sample, ties to even. Between `2^23` and `2^24` floats are whole numbers,
+/// so adding `1.5 * 2^23` makes the hardware round; `std.f32.round_ties_even` branches on the value
+/// instead, which mispredicts on every other sample of music.
+@inline(always)
+priv fn to_pcm16(x: f32) -> i16 {
+    let scaled = std.f32.clamp(x * 32768.0, -32768.0, 32767.0)
+    (scaled + 12582912.0 - 12582912.0).to_i16()
+}
+
+@overflow(wrap)
+priv fn append_pcm16(samples: [f32], mut out: Vec<i16>) {
+    let block: [i16; 128] = [0; 128]
+    let at = 0u64
+    let n = samples.len()
+    out.reserve(n)
+    while at + 128 <= n {
+        let part = samples[at..at + 128]
+        for i in 0..128 { block[i] = to_pcm16(part[i]) }
+        for x in block { out.push(x) }
+        at += 128
+    }
+    for x in samples[at..n] { out.push(to_pcm16(x)) }
+}
+
+/// Resample as much of `input` as possible. Decoders append to `input` directly, which saves a copy.
+pub fn Downsampler.resample(mut d: Downsampler, mut out: Vec<i16>) {
+    if d.taps == 0 {
+        append_pcm16(d.input, mut out)
+        d.input.clear()
+        return
+    }
+    if !d.started {
+        if d.input.len() < d.taps + 1 { return }
+        // Before the first sample the signal is mirrored.
+        let mirrored = [d.input[d.taps - i] for i in 0..d.taps]
+        mirrored.append_copy(d.input)
+        d.input = mirrored
+        d.at = d.taps - (d.taps - 1) / 2
+        d.started = true
+    }
+    d.run(mut out)
+}
+
+/// Emit what is left, mirroring the end of the signal.
+pub fn Downsampler.finish(mut d: Downsampler, mut out: Vec<i16>) {
+    d.resample(mut out)
+    if !d.started { return }
+    let end = d.input.len()
+    let tail = (std.num.min(end - d.at, d.taps) + 1) / 2
+    for i in 0..tail { d.input.push(d.input[end - 1 - i]) }
+    d.run(mut out)
+}
+
+@overflow(wrap)
+priv fn Downsampler.run(mut d: Downsampler, mut out: Vec<i16>) {
+    // The filter may be padded past its last tap; give the padding samples to read.
+    let end = d.input.len()
+    let pad = d.stride - d.taps
+    for _ in 0..pad { d.input.push(0.0) }
+    let input: [f32] = d.input
+    let bank: [f32] = d.bank
+    let at = d.at
+    if d.whole == 4 && d.part == 0 && d.phases == 1 && d.taps == 80 {
+        // CD audio.
+        while at + QUARTER_INPUT <= end {
+            append_pcm16(quarter(input[at..at + QUARTER_INPUT], bank[0..80]), mut out)
+            at += 4 * QUARTER_OUTPUT
+        }
+    }
+    while at + d.taps <= end {
+        let x = input[at..at + d.stride]
+        let row = d.phase * d.stride
+        let value = dot(x, bank[row..row + d.stride])
+        if d.part != 0 {
+            let next = dot(x, bank[row + d.stride..row + 2 * d.stride])
+            value += (next - value) * (d.frac.to_f32() / d.den.to_f32())
+        }
+        out.push(to_pcm16(value))
+        d.frac += d.part
+        d.phase += d.whole
+        if d.frac >= d.den {
+            d.frac -= d.den
+            d.phase += 1
+        }
+        while d.phase >= d.phases {
+            d.phase -= d.phases
+            at += 1
+        }
+    }
+    d.input.truncate(end)
+    let used = std.num.min(at, end)
+    cut(mut d.input, 0, used)
+    d.at = at - used
+}

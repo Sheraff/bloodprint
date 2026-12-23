@@ -1,0 +1,201 @@
+/// The compact fingerprint encoding: XOR deltas as bit distances, in 3-bit codes with 5-bit
+/// overflows, optionally as URL-safe base64 without padding.
+namespace bloodprint
+
+/// A four-byte header has 24 bits for the item count.
+pub const MAX_ITEMS: u64 = 0xff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    /// More than `MAX_ITEMS` items.
+    TooLong,
+    /// Shorter than its header promises.
+    Truncated,
+    /// A bit distance runs past bit 32.
+    Malformed,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub algorithm: u8
+    pub items: u64
+}
+
+pub struct Decoded {
+    pub algorithm: u8
+    pub items: Vec<u32>
+}
+
+priv struct BitPacker {
+    out: Vec<u8>
+    held: u32 = 0
+    used: u32 = 0
+}
+
+@inline
+priv fn BitPacker.put(mut p: BitPacker, value: u32, width: u32) {
+    p.held = p.held | (value << p.used)
+    p.used += width
+    if p.used >= 8 {
+        p.out.push((p.held & 255).to_u8())
+        p.held = p.held >> 8
+        p.used -= 8
+    }
+}
+
+priv fn BitPacker.flush(mut p: BitPacker) {
+    if p.used > 0 { p.out.push((p.held & 255).to_u8()) }
+    p.held = 0
+    p.used = 0
+}
+
+/// Compress raw items. `algorithm` is stored as is, so any byte round-trips.
+pub fn compress(items: [u32], algorithm: u8) -> Vec<u8> fails { CodecError } {
+    let n = items.len()
+    if n > MAX_ITEMS { fail .TooLong }
+    let normal = BitPacker { out: Vec.with_capacity<u8>(n * 4 + 4) }
+    normal.out.push(algorithm)
+    normal.out.push(((n >> 16) & 255).to_u8())
+    normal.out.push(((n >> 8) & 255).to_u8())
+    normal.out.push((n & 255).to_u8())
+    let overflow = BitPacker { out: [] }
+    let previous = 0u32
+    for item in items {
+        let rest = item ^ previous
+        previous = item
+        let last = 0u32
+        while rest != 0 {
+            let bit = rest.trailing_zeros() + 1
+            let distance = bit - last
+            if distance >= 7 {
+                normal.put(7, 3)
+                overflow.put(distance - 7, 5)
+            } else {
+                normal.put(distance, 3)
+            }
+            last = bit
+            rest = rest & (rest - 1)
+        }
+        normal.put(0, 3)
+    }
+    normal.flush()
+    overflow.flush()
+    let BitPacker { out, .. } = move normal
+    for byte in overflow.out { out.push(byte) }
+    out
+}
+
+pub fn decompress_header(data: [u8]) -> Header fails { CodecError } {
+    if data.len() < 4 { fail .Truncated }
+    Header {
+        algorithm: data[0]
+        items: (data[1].to_u64() << 16) | (data[2].to_u64() << 8) | data[3].to_u64()
+    }
+}
+
+/// The `index`th little-endian `width`-bit field of `data`. The caller checks it is in range.
+@inline
+priv fn unpack(data: [u8], index: u64, width: u64) -> u32 {
+    let bit = index * width
+    let at = bit >> 3
+    let pair = data[at].to_u32()
+    if at + 1 < data.len() { pair = pair | (data[at + 1].to_u32() << 8) }
+    (pair >> (bit & 7).to_u32()) & ((1u32 << width.to_u32()) - 1)
+}
+
+/// Undo `compress`. Bytes after the last item are ignored.
+pub fn decompress(data: [u8]) -> Decoded fails { CodecError } {
+    let Header { algorithm, items: count } = decompress_header(data)?
+    if count == 0 { return Decoded { algorithm, items: [] } }
+    let body = data[4..data.len()]
+    let codes = body.len() * 8 / 3
+    let found = 0u64
+    let overflows = 0u64
+    let used = 0u64
+    while found < count {
+        if used >= codes { fail .Truncated }
+        let code = unpack(body, used, 3)
+        if code == 0 { found += 1 }
+        if code == 7 { overflows += 1 }
+        used += 1
+    }
+    let tail_at = (used * 3 + 7) / 8
+    if body.len() < tail_at + (overflows * 5 + 7) / 8 { fail .Truncated }
+    let tail = body[tail_at..body.len()]
+    let items = Vec.with_capacity<u32>(count)
+    let value = 0u32
+    let last = 0u32
+    let overflow = 0u64
+    for i in 0..used {
+        let code = unpack(body, i, 3)
+        if code == 0 {
+            items.push(value)
+            last = 0
+            continue
+        }
+        last += code
+        if code == 7 {
+            last += unpack(tail, overflow, 5)
+            overflow += 1
+        }
+        if last > 32 { fail .Malformed }
+        value = value ^ (1u32 << (last - 1))
+    }
+    Decoded { algorithm, items }
+}
+
+priv const BASE64: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+priv fn base64_reversed() -> [u8; 256] {
+    let table: [u8; 256] = [0; 256]
+    for i in 0..64 { table[BASE64[i].to_u64()] = i.to_u8() }
+    table
+}
+
+/// Bytes outside the alphabet read as zero, as they do upstream.
+priv const BASE64_REVERSED: [u8; 256] = base64_reversed()
+
+pub fn base64_encode(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity((data.len() * 4 + 2) / 3)
+    let held = 0u32
+    let used = 0u32
+    for byte in data {
+        held = ((held << 8) | byte.to_u32()) & 0xffff
+        used += 8
+        while used >= 6 {
+            used -= 6
+            out.push_byte(BASE64[((held >> used) & 63).to_u64()])
+        }
+    }
+    if used > 0 { out.push_byte(BASE64[((held << (6 - used)) & 63).to_u64()]) }
+    out
+}
+
+pub fn base64_decode(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len() * 3 / 4)
+    let held = 0u32
+    let used = 0u32
+    for byte in text {
+        held = ((held << 6) | BASE64_REVERSED[byte.to_u64()].to_u32()) & 0xffff
+        used += 6
+        if used >= 8 {
+            used -= 8
+            out.push(((held >> used) & 255).to_u8())
+        }
+    }
+    out
+}
+
+/// A 32-bit SimHash: similar fingerprints get hashes that differ in few bits.
+pub fn hash(items: [u32]) -> u32 {
+    let counts: [u32; 32] = [0; 32]
+    for item in items {
+        for bit in 0..32 { counts[bit] += (item >> bit.to_u32()) & 1 }
+    }
+    let threshold = (items.len() / 2).to_u32()
+    let result = 0u32
+    for bit in 0..32 {
+        if counts[bit] > threshold { result = result | (1u32 << bit.to_u32()) }
+    }
+    result
+}

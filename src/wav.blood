@@ -1,0 +1,104 @@
+/// Uncompressed audio: WAV files, and raw 16-bit samples.
+namespace bloodprint
+
+@derive(Copy)
+priv enum Encoding { U8, S16, S24, S32, F32 }
+
+@derive(Copy)
+pub struct PcmDecoder {
+    priv encoding: Encoding
+    priv width: u64
+    priv rate: u64
+    priv channels: u64
+    priv at: u64
+    priv end: u64
+}
+
+/// `.None` if `data` is not a WAV file this decoder understands; FFmpeg knows more variants.
+pub fn PcmDecoder.open_wav(data: [u8]) -> Option<PcmDecoder> {
+    if data.len() < 12 || std.bytes.load_u32_be(data, 0) != 0x52494646 || std.bytes.load_u32_be(data, 8) != 0x57415645 {
+        return .None
+    }
+    let at = 12u64
+    let format: Option<PcmDecoder> = .None
+    while at + 8 <= data.len() {
+        let id = std.bytes.load_u32_be(data, at)
+        let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let body = at + 8
+        if id == 0x666d7420 && size >= 16 && body + size <= data.len() {
+            let tag = std.bytes.load_u16_le(data, body)
+            if tag == 0xfffe && size >= 40 { tag = std.bytes.load_u16_le(data, body + 24) }
+            let channels = std.bytes.load_u16_le(data, body + 2).to_u64()
+            let rate = std.bytes.load_u32_le(data, body + 4).to_u64()
+            let align = std.bytes.load_u16_le(data, body + 12).to_u64()
+            let encoding: Encoding = match std.bytes.load_u16_le(data, body + 14) {
+                8 if tag == 1 => .U8,
+                16 if tag == 1 => .S16,
+                24 if tag == 1 => .S24,
+                32 if tag == 1 => .S32,
+                32 if tag == 3 => .F32,
+                _ => { return .None },
+            }
+            let width = encoding.width()
+            if channels == 0 || channels > 2 || !plausible_rate(rate) || align != width * channels { return .None }
+            format = .Some(PcmDecoder { encoding, width, rate, channels, at: 0, end: 0 })
+        }
+        if id == 0x64617461 {
+            let .Some(f) = format else { return .None }
+            // Streaming writers leave the size unset.
+            let length = if size == 0 || size >= 0xffff_fff0 { data.len() } else { size }
+            let end = std.num.min(body + length, data.len())
+            let whole = (end - body) / (f.width * f.channels) * (f.width * f.channels)
+            return .Some(PcmDecoder {
+                encoding: f.encoding, width: f.width, rate: f.rate, channels: f.channels, at: body, end: body + whole,
+            })
+        }
+        at = body + size + size % 2
+    }
+    .None
+}
+
+/// Treat all of `data` as interleaved little-endian 16-bit samples.
+pub fn PcmDecoder.raw_s16(data: [u8], rate: u64, channels: u64) -> PcmDecoder {
+    let frame = channels * 2
+    PcmDecoder { encoding: .S16, width: 2, rate, channels, at: 0, end: data.len() / frame * frame }
+}
+
+priv fn Encoding.width(e: Encoding) -> u64 {
+    match e { .U8 => 1, .S16 => 2, .S24 => 3, .S32 => 4, .F32 => 4 }
+}
+
+pub fn PcmDecoder.sample_rate(d: PcmDecoder) -> u64 { d.rate }
+
+pub fn PcmDecoder.duration_ms(d: PcmDecoder) -> Option<u64> {
+    .Some((d.end - d.at) / (d.width * d.channels) * 1000 / d.rate)
+}
+
+@inline(always)
+priv fn sample(data: [u8], at: u64, encoding: Encoding) -> f32 {
+    match encoding {
+        .U8 => (data[at].to_i32() - 128).to_f32() * (1.0 / 128.0),
+        .S16 => std.bytes.load_u16_le(data, at).to_i16().to_f32() * (1.0 / 32768.0),
+        .S24 => {
+            let low = std.bytes.load_u16_le(data, at).to_u32()
+            (((data[at + 2].to_u32() << 24) | (low << 8)).to_i32()).to_f32() * (1.0 / 2147483648.0)
+        },
+        .S32 => std.bytes.load_u32_le(data, at).to_i32().to_f32() * (1.0 / 2147483648.0),
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(data, at)),
+    }
+}
+
+/// Append the next few thousand samples to `out`; `false` at the end.
+pub fn PcmDecoder.next(mut d: PcmDecoder, data: [u8], mut out: Vec<f32>) -> bool {
+    if d.at >= d.end { return false }
+    let frame = d.width * d.channels
+    let count = std.num.min((d.end - d.at) / frame, 4096)
+    out.reserve(count)
+    for i in 0..count {
+        let at = d.at + i * frame
+        let left = sample(data, at, d.encoding)
+        out.push(if d.channels == 1 { left } else { (left + sample(data, at + d.width, d.encoding)) * 0.5 })
+    }
+    d.at += count * frame
+    true
+}

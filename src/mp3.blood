@@ -1,0 +1,1093 @@
+/// An MPEG Layer III decoder that produces only what a fingerprint needs: mono, up to 3520 Hz.
+///
+/// Fingerprints ignore everything above that, so higher subbands are not decoded. Reading a granule's
+/// Huffman data can stop at the first useless line (its length is in the side info), and the inverse
+/// transforms run on a fifth of the spectrum. Every transform in the format is linear, so the
+/// channels are also mixed before the transforms, and for mid/side frames, where the average of
+/// left and right *is* the mid channel, the side channel is never read at all.
+namespace bloodprint
+
+/// How many subbands affect frequencies up to `MAX_FREQ`. Each one is `rate / 64` wide and leaks half
+/// that into its neighbours.
+priv fn useful_bands(rate: u64) -> u64 {
+    let width = rate.to_f64() / 64.0
+    std.num.min(((MAX_FREQ + width / 2.0) / width).to_u64() + 1, 32)
+}
+
+priv const LINES: u64 = 576
+priv const SUBBAND: u64 = 18
+
+/// Slots of synthesis history kept before the ring moves its tail back to the end.
+priv const RING_SLOTS: u64 = 144
+
+@derive(Copy)
+priv struct FrameHeader {
+    /// Half-rate MPEG-2 and 2.5: one granule per frame and different scale factors.
+    lsf: bool
+    layer: u32
+    rate_index: u64
+    rate: u64
+    bitrate: u64
+    size: u64
+    channels: u64
+    protected: bool
+    mid_side: bool
+    intensity: bool
+}
+
+priv const BITRATES: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+priv const BITRATES_LSF: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+
+/// The Layer III frame header at `at`, if there is a plausible one.
+priv fn frame_header(data: [u8], at: u64) -> Option<FrameHeader> {
+    if at + 4 > data.len() { return .None }
+    let h = std.bytes.load_u32_be(data, at)
+    let layer = 4 - ((h >> 17) & 3)
+    let bitrate_index = ((h >> 12) & 15).to_u64()
+    let base_index = ((h >> 10) & 3).to_u64()
+    if (h >> 21) != 0x7ff || layer != 3 || bitrate_index == 15 || bitrate_index == 0 || base_index == 3 {
+        return .None
+    }
+    let v25 = (h & (1 << 20)) == 0
+    let lsf = v25 || (h & (1 << 19)) == 0
+    let halvings: u64 = if v25 { 2 } else if lsf { 1 } else { 0 }
+    let base: [u64; 3] = [44100, 48000, 32000]
+    let rate = base[base_index] >> halvings
+    let bitrate = if lsf { BITRATES_LSF[bitrate_index] } else { BITRATES[bitrate_index] }
+    let mode = (h >> 6) & 3
+    .Some(FrameHeader {
+        lsf
+        layer
+        rate_index: base_index + 3 * halvings
+        rate
+        bitrate: bitrate * 1000
+        size: bitrate * 144000 / (if lsf { rate * 2 } else { rate }) + ((h >> 9) & 1).to_u64()
+        channels: if mode == 3 { 1 } else { 2 }
+        protected: (h & (1 << 16)) == 0
+        mid_side: mode == 1 && (h & 32) != 0
+        intensity: mode == 1 && (h & 16) != 0
+    })
+}
+
+priv fn FrameHeader.samples(h: FrameHeader) -> u64 { if h.lsf { 576 } else { 1152 } }
+
+/// Whether two headers can belong to the same stream.
+priv fn FrameHeader.agrees(a: FrameHeader, b: FrameHeader) -> bool { a.rate == b.rate && a.lsf == b.lsf }
+
+/// `x ^ (4/3)` for every value a Huffman pair can hold: 15 plus 13 linbits.
+priv fn pow43_table() -> [f32; 8207] {
+    let table: [f32; 8207] = [0.0; 8207]
+    for i in 0..8207 { table[i] = (i.to_f64() * std.f64.cbrt(i.to_f64())).to_f32() }
+    table
+}
+
+priv const POW43: [f32; 8207] = pow43_table()
+
+/// `2 ^ (q / 4)` for `q` from `-GAIN_BIAS`.
+priv const GAIN_BIAS: i64 = 400
+
+priv fn gain_table() -> [f32; 512] {
+    let table: [f32; 512] = [0.0; 512]
+    for i in 0..512 { table[i] = std.f64.exp2((i.to_i64() - GAIN_BIAS).to_f64() / 4.0).to_f32() }
+    table
+}
+
+priv const GAINS: [f32; 512] = gain_table()
+
+/// The boundaries of the long scale factor bands.
+priv fn long_starts() -> [[u16; 23]; 9] {
+    let starts: [[u16; 23]; 9] = [[0; 23]; 9]
+    for rate in 0..9 {
+        for band in 0..22 { starts[rate][band + 1] = starts[rate][band] + LONG_BANDS[rate][band].to_u16() }
+    }
+    starts
+}
+
+priv const LONG_STARTS: [[u16; 23]; 9] = long_starts()
+
+/// Aliasing butterflies between neighbouring subbands: cosines, then sines.
+priv fn alias_table() -> [[f32; 8]; 2] {
+    let c: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+    let table: [[f32; 8]; 2] = [[0.0; 8]; 2]
+    for i in 0..8 {
+        let cs = 1.0 / std.f64.sqrt(1.0 + c[i] * c[i])
+        table[0][i] = cs.to_f32()
+        table[1][i] = (cs * c[i]).to_f32()
+    }
+    table
+}
+
+priv const ALIAS: [[f32; 8]; 2] = alias_table()
+
+/// Outputs 9..27 of the 36-point inverse MDCT; the others mirror them.
+priv fn long_basis() -> [[f32; 18]; 18] {
+    let basis: [[f32; 18]; 18] = [[0.0; 18]; 18]
+    for i in 0..18 {
+        for k in 0..18 {
+            let angle = std.f64.PI / 72.0 * ((2 * (i + 9) + 19) * (2 * k + 1)).to_f64()
+            basis[i][k] = std.f64.cos(angle).to_f32()
+        }
+    }
+    basis
+}
+
+/// Outputs 3..9 of the 12-point one.
+priv fn short_basis() -> [[f32; 6]; 6] {
+    let basis: [[f32; 6]; 6] = [[0.0; 6]; 6]
+    for i in 0..6 {
+        for k in 0..6 {
+            let angle = std.f64.PI / 24.0 * ((2 * (i + 3) + 7) * (2 * k + 1)).to_f64()
+            basis[i][k] = std.f64.cos(angle).to_f32()
+        }
+    }
+    basis
+}
+
+priv const LONG_BASIS: [[f32; 18]; 18] = long_basis()
+priv const SHORT_BASIS: [[f32; 6]; 6] = short_basis()
+
+/// Windows by block type: normal, start, short (12 long) and stop.
+priv fn block_windows() -> [[f32; 36]; 4] {
+    let windows: [[f32; 36]; 4] = [[0.0; 36]; 4]
+    for i in 0..36 {
+        let long = std.f64.sin(std.f64.PI / 36.0 * (i.to_f64() + 0.5)).to_f32()
+        windows[0][i] = long
+        if i < 18 { windows[1][i] = long } else { windows[3][i] = long }
+    }
+    for i in 0..12 { windows[2][i] = std.f64.sin(std.f64.PI / 12.0 * (i.to_f64() + 0.5)).to_f32() }
+    for i in 0..6 {
+        windows[1][18 + i] = 1.0
+        windows[1][24 + i] = windows[2][6 + i]
+        windows[3][6 + i] = windows[2][i]
+        windows[3][12 + i] = 1.0
+    }
+    windows
+}
+
+priv const WINDOWS: [[f32; 36]; 4] = block_windows()
+
+/// `cos((16 + i)(2 band + 1) pi / 64)`: how each subband feeds the 64 synthesis phases.
+priv fn matrixing() -> [[f32; 64]; 32] {
+    let table: [[f32; 64]; 32] = [[0.0; 64]; 32]
+    for band in 0..32 {
+        for i in 0..64 {
+            table[band][i] = std.f64.cos(std.f64.PI / 64.0 * ((16 + i) * (2 * band + 1)).to_f64()).to_f32()
+        }
+    }
+    table
+}
+
+priv const MATRIXING: [[f32; 64]; 32] = matrixing()
+
+/// Side info of one granule of one channel.
+@derive(Copy)
+priv struct Granule {
+    bits: u64 = 0
+    /// Lines where the three pair-coded regions end.
+    region_ends: [u64; 3] = [0; 3]
+    global_gain: i64 = 0
+    scale_bits: u64 = 0
+    /// 0 normal, 1 start, 2 short, 3 stop.
+    block_type: u64 = 0
+    /// The two lowest subbands use normal long blocks.
+    mixed: bool = false
+    tables: [u8; 3] = [0; 3]
+    subblock_gain: [i64; 3] = [0; 3]
+    preemphasis: bool = false
+    scale_shift: i64 = 1
+    quad_table: u64 = 0
+    /// Bit `3 - k`: group `k` of scale factors repeats the first granule's.
+    reuse: u64 = 0
+}
+
+/// Whether the inverse transform treats both granules alike.
+priv fn Granule.same_shape(a: Granule, b: Granule) -> bool { a.block_type == b.block_type && a.mixed == b.mixed }
+
+/// How many long bands, and from which short band on.
+priv fn Granule.layout(g: Granule, rate_index: u64) -> (u64, u64) {
+    if g.block_type != 2 { return (22, 13) }
+    if !g.mixed { return (0, 0) }
+    (if rate_index <= 2 { 8 } else { 6 }, 3)
+}
+
+/// Big-endian bit reading from a buffer with at least eight spare bytes at the end.
+@inline(always)
+@overflow(wrap)
+priv fn peek(data: [u8], pos: u64) -> u64 { std.bytes.load_u64_be(data, pos >> 3) << (pos & 7) }
+
+@inline(always)
+@overflow(wrap)
+priv fn take_bits(data: [u8], mut pos: u64, width: u64) -> u64 {
+    if width == 0 { return 0 }
+    let value = peek(data, pos) >> (64 - width)
+    pos += width
+    value
+}
+
+pub struct Mp3Decoder {
+    priv first: FrameHeader
+    /// Next byte of the file to read, and where the audio ends.
+    priv at: u64
+    priv end: u64
+    /// Decoded samples still to drop from the start, and the index at which to stop.
+    priv skip: u64
+    priv produced: u64
+    priv last: u64
+    priv duration_ms: u64
+    /// Whether `filter` replaces the filter bank and the resampler.
+    priv direct: bool
+    priv filter: DirectFilter
+    /// Subbands decoded, and that many rounded up to whole vectors, in vectors.
+    priv bands: u64
+    priv groups: u64
+    /// Main data: what later frames may still refer to, then the current frame, then padding.
+    priv main: Vec<u8>
+    priv main_len: u64
+    priv scale: [[u8; 40]; 2]
+    priv lines: Vec<f32>
+    priv side_lines: Vec<f32>
+    priv overlap: Vec<simd<f32, 8>>
+    priv subbands: Vec<f32>
+    priv ring: Vec<f32>
+    priv ring_at: u64
+    /// 576 zeros, to extend outputs with.
+    priv silence: Vec<f32>
+}
+
+/// The total size of any ID3v2 tags at the start.
+fn id3v2_size(data: [u8]) -> u64 {
+    let at = 0u64
+    while at + 10 <= data.len() && data[at] == 'I' && data[at + 1] == 'D' && data[at + 2] == '3' {
+        let size = 0u64
+        for i in 6..10 { size = (size << 7) | (data[at + i] & 127).to_u64() }
+        at += 10 + size + (if (data[at + 5] & 16) != 0 { 10 } else { 0 })
+    }
+    std.num.min(at, data.len())
+}
+
+/// Find the audio in `data`. `.None` if this is not Layer III.
+pub fn Mp3Decoder.open(data: [u8]) -> Option<Mp3Decoder> {
+    let start = id3v2_size(data)
+    let end = data.len()
+    if end >= 128 && data[end - 128] == 'T' && data[end - 127] == 'A' && data[end - 126] == 'G' { end -= 128 }
+    let info = stream_info(data, start)
+    let from = info.audio
+    // The first frame is the first header followed by another one that agrees with it.
+    let at = from
+    let first = loop {
+        if at >= end || at - from >= 65536 { return .None }
+        if frame_header(data, at) is .Some(h) {
+            if frame_header(data, at + h.size) is .Some(next) { if h.agrees(next) { break h } }
+            // A file of a single frame has nothing to follow it.
+            if at == from && at + h.size >= end { break h }
+        }
+        at += 1
+    }
+    let duration_ms = if info.frames > 0 {
+        let samples = info.frames * first.samples()
+        (samples - std.num.min(info.padding, samples)) * 1000 / first.rate
+    } else {
+        estimate_duration(data, at, first)
+    }
+    let bands = useful_bands(first.rate)
+    let groups = (bands + 7) / 8
+    let direct = first.rate == DIRECT_RATE
+    .Some(Mp3Decoder {
+        first
+        at
+        end
+        // In direct mode, count in samples at the output rate.
+        skip: if direct { info.skip / 4 } else { info.skip }
+        produced: 0
+        last: if direct { (info.last - info.skip % 4 + 3) / 4 } else { info.last }
+        direct
+        filter: if direct { DirectFilter.new(info.skip % 4) } else { DirectFilter { weights: [], history: [], len: 0, blank: [] } }
+        duration_ms
+        bands
+        groups
+        main: std.Vec.filled(8192, 0u8)
+        main_len: 0
+        scale: [[0; 40]; 2]
+        lines: std.Vec.filled(LINES + 32, 0.0f32)
+        side_lines: std.Vec.filled(LINES + 32, 0.0f32)
+        overlap: std.Vec.filled(SUBBAND * groups, std.simd.f32x8.splat(0.0))
+        subbands: std.Vec.filled(SUBBAND * groups * 8, 0.0f32)
+        ring: std.Vec.filled((RING_SLOTS + 16) * 64, 0.0f32)
+        ring_at: RING_SLOTS * 64
+        silence: std.Vec.filled(LINES, 0.0f32)
+    })
+}
+
+/// The rate of the samples `next` returns.
+pub fn Mp3Decoder.sample_rate(d: Mp3Decoder) -> u64 { if d.direct { SAMPLE_RATE } else { d.first.rate } }
+
+pub fn Mp3Decoder.duration_ms(d: Mp3Decoder) -> Option<u64> { .Some(d.duration_ms) }
+
+@derive(Copy)
+priv struct StreamInfo {
+    /// Where the first audio frame may start.
+    audio: u64
+    /// Zero when unknown.
+    frames: u64
+    skip: u64 = 0
+    last: u64 = 0xffff_ffff_ffff
+    /// Samples the encoder added at both ends, if it says so.
+    padding: u64 = 0
+}
+
+/// Read the Xing, Info or VBRI frame at `at`, which carries no audio itself.
+priv fn stream_info(data: [u8], at: u64) -> StreamInfo {
+    let none = StreamInfo { audio: at, frames: 0 }
+    let .Some(h) = frame_header(data, at) else { return none }
+    let limit = data.len()
+    let after = at + h.size
+    let xing = at + 4 + (if h.lsf {
+        if h.channels == 1 { 9u64 } else { 17 }
+    } else {
+        if h.channels == 1 { 17 } else { 32 }
+    })
+    if after > limit { return none }
+    if xing + 8 <= limit {
+        let tag = std.bytes.load_u32_be(data, xing)
+        if tag == 0x58696e67 || tag == 0x496e666f {
+            let flags = std.bytes.load_u32_be(data, xing + 4)
+            let info = StreamInfo { audio: after, frames: 0 }
+            let size = 0u64
+            let p = xing + 8
+            if (flags & 1) != 0 && p + 4 <= limit {
+                info.frames = std.bytes.load_u32_be(data, p).to_u64()
+                p += 4
+            }
+            if (flags & 2) != 0 && p + 4 <= limit {
+                size = std.bytes.load_u32_be(data, p).to_u64()
+                p += 4
+            }
+            // A file much longer than its header says is several files joined together.
+            let actual = limit - at
+            if size > 0 && actual > size && actual - size > (size >> 4) { info.frames = 0 }
+            if (flags & 4) != 0 { p += 100 }
+            if (flags & 8) != 0 { p += 4 }
+            if p + 24 <= limit {
+                let encoder = std.bytes.load_u32_be(data, p)
+                if encoder == 0x4c414d45 || encoder == 0x4c617666 || encoder == 0x4c617663 {
+                    // LAME, Lavf and Lavc record how much silence they added around the music.
+                    let padding = std.bytes.load_u32_be(data, p + 20) & 0xff_ffff
+                    info.skip = (padding >> 12).to_u64() + 529
+                    let total = info.frames * h.samples()
+                    let end_padding = (padding & 4095).to_u64()
+                    info.padding = info.skip - 529 + end_padding
+                    if info.frames > 0 && end_padding > 529 { info.last = total + 529 - end_padding }
+                }
+            }
+            if info.frames == 0 && size == 0 { return none }
+            return info
+        }
+    }
+    let vbri = at + 36
+    if vbri + 18 <= limit && std.bytes.load_u32_be(data, vbri) == 0x56425249 {
+        return StreamInfo { audio: after, frames: std.bytes.load_u32_be(data, vbri + 14).to_u64() }
+    }
+    none
+}
+
+/// Without a frame count: trust a constant bit rate, and otherwise count the frames.
+priv fn estimate_duration(data: [u8], from: u64, first: FrameHeader) -> u64 {
+    let end = data.len()
+    let at = from
+    let frames = 0u64
+    let constant = true
+    while at < end {
+        let .Some(h) = frame_header(data, at) else {
+            at += 1
+            continue
+        }
+        if h.bitrate != first.bitrate { constant = false }
+        frames += 1
+        at += h.size
+        if frames == 200 && constant { return (end - from) * 8000 / first.bitrate }
+    }
+    if constant { (end - from) * 8000 / first.bitrate } else { frames * first.samples() * 1000 / first.rate }
+}
+
+/// Append the next frame's audio to `out`; `false` at the end.
+pub fn Mp3Decoder.next(mut d: Mp3Decoder, data: [u8], mut out: Vec<f32>) -> bool {
+    loop {
+        if d.produced >= d.last { return false }
+        if d.at + 4 > d.end { return false }
+        let h = match frame_header(data, d.at) {
+            .Some(h) if h.agrees(d.first) => h,
+            _ => {
+                // Junk between frames, or a tag.
+                d.at += 1
+                continue
+            },
+        }
+        let frame = data[d.at..std.num.min(d.at + h.size, d.end)]
+        d.at += h.size
+        let from = out.len()
+        if !d.decode_frame(frame, h, mut out) {
+            out.truncate(from)
+            continue
+        }
+        d.trim(from, mut out)
+        return true
+    }
+}
+
+/// Of the new samples `out[from..]`, drop those that encoders add before and after the music.
+priv fn Mp3Decoder.trim(mut d: Mp3Decoder, from: u64, mut out: Vec<f32>) {
+    let count = out.len() - from
+    if d.produced + count > d.last { out.truncate(from + d.last - d.produced) }
+    d.produced += count
+    if d.skip > 0 {
+        let drop = std.num.min(d.skip, out.len() - from)
+        cut(mut out, from, from + drop)
+        d.skip -= drop
+    }
+}
+
+/// `false` if the frame's side info is unusable, in which case it contributes no audio.
+priv fn Mp3Decoder.decode_frame(mut d: Mp3Decoder, frame: [u8], h: FrameHeader, mut out: Vec<f32>) -> bool {
+    let side_at: u64 = if h.protected { 6 } else { 4 }
+    let side_len: u64 = if h.lsf {
+        if h.channels == 1 { 9 } else { 17 }
+    } else {
+        if h.channels == 1 { 17 } else { 32 }
+    }
+    if frame.len() < side_at + side_len { return false }
+    let side: [u8; 48] = [0; 48]
+    for i in 0..side_len { side[i] = frame[side_at + i] }
+    let granules: [[Granule; 2]; 2] = [[Granule {}; 2]; 2]
+    let back = 0u64
+    let parsed = read_side_info(side, h, mut granules, mut back)
+    let had = d.append_main_data(frame[side_at + side_len..frame.len()])
+    if !parsed { return false }
+
+    // Main data starts `back` bytes before this frame. When the stream was cut there, the granules that
+    // needed the missing bytes are silent.
+    let count: u64 = if h.lsf { 1 } else { 2 }
+    let total = d.main_len * 8
+    let pos = 0u64
+    let first = 0u64
+    if back <= had {
+        pos = (had - back) * 8
+    } else {
+        let missing = (back - had) * 8
+        let skipped = 0u64
+        while first < count && skipped < missing {
+            for ch in 0..h.channels { skipped += granules[first][ch].bits }
+            first += 1
+        }
+        if skipped >= missing { pos = skipped - missing }
+    }
+    for g in 0..count {
+        if g < first {
+            for i in 0..LINES { d.lines[i] = 0.0 }
+            d.inverse_mdct(Granule {}, false)
+        } else {
+            d.decode_granule(h, granules[g], mut pos, total)
+        }
+        d.synthesize(mut out)
+    }
+    true
+}
+
+/// Append a frame's main data, returning how many earlier bytes precede it.
+priv fn Mp3Decoder.append_main_data(mut d: Mp3Decoder, bytes: [u8]) -> u64 {
+    let keep = std.num.min(d.main_len, 511)
+    d.main.copy_within(0, d.main_len - keep, keep)
+    let n = std.num.min(bytes.len(), 4096)
+    d.main.copy_from_slice(keep, bytes, 0, n)
+    d.main_len = keep + n
+    for i in 0..64 { d.main[d.main_len + i] = 0 }
+    keep
+}
+
+priv fn read_side_info(side: [u8], h: FrameHeader, mut granules: [[Granule; 2]; 2], mut back: u64) -> bool {
+    let pos = 0u64
+    let reuse: [u64; 2] = [0, 0]
+    if h.lsf {
+        back = take_bits(side, mut pos, 8)
+        pos += h.channels
+    } else {
+        back = take_bits(side, mut pos, 9)
+        pos += if h.channels == 2 { 3 } else { 5 }
+        for ch in 0..h.channels { reuse[ch] = take_bits(side, mut pos, 4) }
+    }
+    let starts = LONG_STARTS[h.rate_index]
+    for gr in 0..(if h.lsf { 1u64 } else { 2 }) {
+        for ch in 0..h.channels {
+            let g = Granule {}
+            if gr == 1 { g.reuse = reuse[ch] }
+            g.bits = take_bits(side, mut pos, 12)
+            let pairs = take_bits(side, mut pos, 9)
+            if pairs > 288 { return false }
+            g.global_gain = take_bits(side, mut pos, 8).to_i64()
+            g.scale_bits = take_bits(side, mut pos, if h.lsf { 9 } else { 4 })
+            let ends: [u64; 3] = [576; 3]
+            if take_bits(side, mut pos, 1) == 1 {
+                g.block_type = take_bits(side, mut pos, 2)
+                if g.block_type == 0 { return false }
+                g.mixed = take_bits(side, mut pos, 1) == 1
+                for i in 0..2 { g.tables[i] = take_bits(side, mut pos, 5).to_u8() }
+                for i in 0..3 { g.subblock_gain[i] = take_bits(side, mut pos, 3).to_i64() }
+                ends[0] = if h.rate_index == 8 {
+                    if g.block_type == 2 { 72 } else { 108 }
+                } else {
+                    if g.block_type == 2 || h.rate_index <= 2 { 36 } else { 54 }
+                }
+            } else {
+                for i in 0..3 { g.tables[i] = take_bits(side, mut pos, 5).to_u8() }
+                let a = take_bits(side, mut pos, 4)
+                let b = take_bits(side, mut pos, 3)
+                ends[0] = starts[a + 1].to_u64()
+                ends[1] = starts[std.num.min(a + b + 2, 22)].to_u64()
+            }
+            for i in 0..3 { g.region_ends[i] = std.num.min(ends[i], pairs * 2) }
+            if !h.lsf { g.preemphasis = take_bits(side, mut pos, 1) == 1 }
+            g.scale_shift = take_bits(side, mut pos, 1).to_i64() + 1
+            g.quad_table = take_bits(side, mut pos, 1)
+            granules[gr][ch] = g
+        }
+    }
+    true
+}
+
+/// Decode one granule of every channel into `subbands`.
+priv fn Mp3Decoder.decode_granule(mut d: Mp3Decoder, h: FrameHeader, granules: [Granule; 2], mut pos: u64, total: u64) {
+    let mid = granules[0]
+    let side = granules[1]
+    // Lines needed: the decoded subbands plus the eight that alias into the last of them.
+    let needed = std.num.min(d.bands * SUBBAND + 8, LINES)
+    if h.channels == 1 {
+        read_lines(d.main, h, mid, 0, 0, needed, total, mut pos, mut d.scale[0], mut d.lines)
+        d.shape_lines(mid, h.rate_index)
+        d.inverse_mdct(mid, false)
+        return
+    }
+    if h.mid_side && !h.intensity && mid.same_shape(side) {
+        // (left + right) / 2 = mid / sqrt(2), and two gain steps are a factor of 1 / sqrt(2).
+        read_lines(d.main, h, mid, 0, -2, needed, total, mut pos, mut d.scale[0], mut d.lines)
+        pos = std.num.min(pos + side.bits, total)
+        d.shape_lines(mid, h.rate_index)
+        d.inverse_mdct(mid, false)
+        return
+    }
+    // Four gain steps halve both channels, so that adding them averages. Intensity stereo depends on
+    // where the right channel's spectrum ends, so it needs every line.
+    let want = if h.intensity { LINES } else { needed }
+    read_lines(d.main, h, mid, 0, -4, want, total, mut pos, mut d.scale[0], mut d.lines)
+    read_lines(d.main, h, side, 1, -4, want, total, mut pos, mut d.scale[1], mut d.side_lines)
+    if h.intensity {
+        joint_stereo(h, side, d.scale[1], mut d.lines, mut d.side_lines)
+    } else if h.mid_side {
+        rotate(mut d.lines, mut d.side_lines, 0, needed)
+    }
+    if mid.same_shape(side) {
+        for i in 0..needed { d.lines[i] += d.side_lines[i] }
+        d.shape_lines(mid, h.rate_index)
+        d.inverse_mdct(mid, false)
+    } else {
+        d.shape_lines(mid, h.rate_index)
+        d.inverse_mdct(mid, false)
+        std.mem.swap(mut d.lines, mut d.side_lines)
+        d.shape_lines(side, h.rate_index)
+        d.inverse_mdct(side, true)
+    }
+}
+
+/// How many bits each group of MPEG-1 scale factors takes.
+priv const SCALE_WIDTHS: [[u8; 16]; 2] = [
+    [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4],
+    [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3],
+]
+
+/// Sizes of the four groups of MPEG-2 scale factors, by coding and block layout.
+priv const LSF_GROUPS: [[[u8; 4]; 3]; 6] = [
+    [[6, 5, 5, 5], [9, 9, 9, 9], [6, 9, 9, 9]],
+    [[6, 5, 7, 3], [9, 9, 12, 6], [6, 9, 12, 6]],
+    [[11, 10, 0, 0], [18, 18, 0, 0], [15, 18, 0, 0]],
+    [[7, 7, 7, 0], [12, 12, 12, 0], [6, 15, 12, 0]],
+    [[6, 6, 6, 3], [12, 9, 9, 6], [6, 12, 9, 6]],
+    [[8, 8, 5, 0], [15, 12, 9, 0], [6, 18, 9, 0]],
+]
+
+priv const PREEMPHASIS: [u8; 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+
+/// Read `g`'s scale factors into `scale`. Returns whether to apply the preemphasis table.
+priv fn read_scale_factors(main: [u8], h: FrameHeader, g: Granule, channel: u64, mut pos: u64, mut scale: [u8; 40]) -> bool {
+    if !h.lsf {
+        let low = SCALE_WIDTHS[0][g.scale_bits].to_u64()
+        let high = SCALE_WIDTHS[1][g.scale_bits].to_u64()
+        if g.block_type == 2 {
+            let split: u64 = if g.mixed { 17 } else { 18 }
+            for i in 0..split { scale[i] = take_bits(main, mut pos, low).to_u8() }
+            for i in split..split + 18 { scale[i] = take_bits(main, mut pos, high).to_u8() }
+            for i in split + 18..40 { scale[i] = 0 }
+        } else {
+            let from: [u64; 5] = [0, 6, 11, 16, 21]
+            for k in 0..4 {
+                if (g.reuse & (8u64 >> k)) != 0 { continue }
+                for i in from[k]..from[k + 1] {
+                    scale[i] = take_bits(main, mut pos, if k < 2 { low } else { high }).to_u8()
+                }
+            }
+            for i in 21..40 { scale[i] = 0 }
+        }
+        return g.preemphasis
+    }
+    let code = g.scale_bits
+    let widths: [u64; 4] = [0; 4]
+    let coding = 0u64
+    if h.intensity && channel == 1 {
+        let c = code >> 1
+        if c < 180 {
+            widths = [c / 36, c / 6 % 6, c % 6, 0]
+            coding = 3
+        } else if c < 244 {
+            let c = c - 180
+            widths = [c / 16, c / 4 % 4, c % 4, 0]
+            coding = 4
+        } else {
+            let c = c - 244
+            widths = [c / 3, c % 3, 0, 0]
+            coding = 5
+        }
+    } else if code < 400 {
+        widths = [code / 80, code / 16 % 5, code / 4 % 4, code % 4]
+    } else if code < 500 {
+        let c = code - 400
+        widths = [c / 20, c / 4 % 5, c % 4, 0]
+        coding = 1
+    } else {
+        let c = code - 500
+        widths = [c / 3, c % 3, 0, 0]
+        coding = 2
+    }
+    let layout: u64 = if g.block_type != 2 { 0 } else if g.mixed { 2 } else { 1 }
+    let at = 0u64
+    for k in 0..4 {
+        for _ in 0..LSF_GROUPS[coding][layout][k].to_u64() {
+            scale[at] = take_bits(main, mut pos, widths[k]).to_u8()
+            at += 1
+        }
+    }
+    for i in at..40 { scale[i] = 0 }
+    coding == 2
+}
+
+/// `x ^ (4/3)` with the sign from the top bit of `sign`.
+@inline(always)
+priv fn dequantize(x: u64, sign: u64) -> f32 {
+    std.f32.from_bits(POW43[x].to_bits() | ((sign >> 32).to_u32() & 0x8000_0000))
+}
+
+/// Decode the pair at the top of `word` into `lines[i]` and `lines[i + 1]`, shifting it out and
+/// returning its length. Values in music are unpredictable, so the only branches that depend on them
+/// are for codes longer than ten bits.
+@inline(always)
+@overflow(wrap)
+priv fn read_pair(mut word: u64, root: u64, linbits: u64, mut lines: [f32], i: u64) -> u64 {
+    let entry = HUFFMAN.entries[root + (word >> (64 - HUFFMAN_ROOT))]
+    if entry >= HUFFMAN_NODE {
+        let second = (word >> (64 - HUFFMAN_ROOT - HUFFMAN_SECOND)) & ((1u64 << HUFFMAN_SECOND) - 1)
+        entry = HUFFMAN.entries[(entry ^ HUFFMAN_NODE).to_u64() + second]
+        if entry >= HUFFMAN_NODE {
+            let third = (word >> (64 - HUFFMAN_ROOT - HUFFMAN_SECOND - HUFFMAN_THIRD)) & ((1u64 << HUFFMAN_THIRD) - 1)
+            entry = HUFFMAN.entries[(entry ^ HUFFMAN_NODE).to_u64() + third]
+        }
+    }
+    let x = ((entry >> 4) & 15).to_u64()
+    let y = (entry & 15).to_u64()
+    let length = ((entry >> 16) & 31).to_u64() + (entry >> 24).to_u64() * linbits
+    let rest = word << ((entry >> 8) & 31).to_u64()
+    word = word << length
+    if linbits > 0 {
+        // `(rest >> 1) >> (63 - n)` is the next `n` bits, also when `n` is zero.
+        let more = if x == 15 { linbits } else { 0 }
+        x += (rest >> 1) >> (63 - more)
+        rest = rest << more
+    }
+    lines[i] = dequantize(x, rest)
+    rest = rest << (if x != 0 { 1 } else { 0 })
+    if linbits > 0 {
+        let more = if y == 15 { linbits } else { 0 }
+        y += (rest >> 1) >> (63 - more)
+        rest = rest << more
+    }
+    lines[i + 1] = dequantize(y, rest)
+    length
+}
+
+/// Read `lines[from..until]` as Huffman coded pairs, stopping early if the granule's bits run out.
+/// Returns where it stopped. `at_once` pairs of this table always fit in the 57 bits that one load
+/// guarantees; loading is most of the latency from one pair to the next.
+@inline(always)
+@overflow(wrap)
+priv fn read_pairs(
+    main: [u8], mut pos: u64, end: u64, root: u64, linbits: u64, at_once: u64,
+    mut lines: [f32], from: u64, until: u64,
+) -> u64 {
+    let i = from
+    let at = pos
+    while i + at_once * 2 <= until && at + 57 <= end {
+        let word = peek(main, at)
+        for _ in 0..at_once {
+            at += read_pair(mut word, root, linbits, mut lines, i)
+            i += 2
+        }
+    }
+    while i < until && at < end {
+        let word = peek(main, at)
+        at += read_pair(mut word, root, linbits, mut lines, i)
+        i += 2
+    }
+    pos = at
+    i
+}
+
+/// Read one granule of one channel: `lines[..needed]` at least, in bitstream order, scaled by
+/// `2 ^ (extra_gain / 4)` on top of its own gains. Those of `lines[..needed]` it has no bits for are zero.
+@overflow(wrap)
+priv fn read_lines(
+    main: [u8], h: FrameHeader, g: Granule, channel: u64, extra_gain: i64, needed: u64, total: u64,
+    mut pos: u64, mut scale: [u8; 40], mut lines: [f32],
+) {
+    let start = pos
+    let end = std.num.min(start + g.bits, total)
+    let preemphasis = read_scale_factors(main, h, g, channel, mut pos, mut scale)
+
+    // Which gain applies up to which line. Reading stops at the end of the band that covers `needed`.
+    let (long_end, short_start) = g.layout(h.rate_index)
+    let gains: [f32; 40] = [0.0; 40]
+    let ends: [u64; 40] = [0; 40]
+    let bands = 0u64
+    let line = 0u64
+    let gain = g.global_gain - 210 + extra_gain + GAIN_BIAS
+    for i in 0..long_end {
+        if line >= needed { break }
+        line += LONG_BANDS[h.rate_index][i].to_u64()
+        let factor = scale[i].to_i64() + (if preemphasis { PREEMPHASIS[i].to_i64() } else { 0 })
+        gains[bands] = GAINS[(gain - (factor << g.scale_shift)).to_u64() & 511]
+        ends[bands] = line
+        bands += 1
+    }
+    let at = long_end
+    for i in short_start..13 {
+        if line >= needed { break }
+        for window in 0..3 {
+            line += SHORT_BANDS[h.rate_index][i].to_u64()
+            let q = gain - 8 * g.subblock_gain[window] - (scale[at].to_i64() << g.scale_shift)
+            gains[bands] = GAINS[q.to_u64() & 511]
+            ends[bands] = line
+            bands += 1
+            at += 1
+        }
+    }
+    let stop = std.num.min(line, LINES)
+
+    let i = 0u64
+    for part in 0..3 {
+        let until = std.num.min(g.region_ends[part], stop)
+        let select = g.tables[part].to_u64()
+        let table = PAIR_TABLE[select].to_u64()
+        if table == 15 {
+            while i < until {
+                lines[i] = 0.0
+                i += 1
+            }
+            continue
+        }
+        let linbits = PAIR_LINBITS[select].to_u64()
+        let root = HUFFMAN.roots[table].to_u64()
+        // Each arm is compiled for its constants.
+        let longest = HUFFMAN_LONGEST[table].to_u64() + 2 + 2 * linbits
+        i = if longest <= 14 {
+            read_pairs(main, mut pos, end, root, 0, 4, mut lines, i, until)
+        } else if linbits == 0 {
+            read_pairs(main, mut pos, end, root, 0, 2, mut lines, i, until)
+        } else if longest <= 28 {
+            read_pairs(main, mut pos, end, root, linbits, 2, mut lines, i, until)
+        } else {
+            read_pairs(main, mut pos, end, root, linbits, 1, mut lines, i, until)
+        }
+        if i < until { break }
+    }
+    // Four lines of -1, 0 or 1 at a time until the granule's bits run out.
+    let before = pos
+    while i + 4 <= stop {
+        if pos >= end {
+            // Some encoders write a last quad that does not fit; it is not audio.
+            if pos > start + g.bits && before != pos { i -= 4 }
+            break
+        }
+        before = pos
+        let word = peek(main, pos)
+        let entry = QUADS[g.quad_table * 64 + (word >> 58)].to_u64()
+        let length = entry >> 4
+        word = word << length
+        pos += length
+        for k in 0..4 {
+            let present = (entry >> (3 - k)) & 1
+            lines[i + k] = if present == 1 { dequantize(1, word) } else { 0.0 }
+            word = word << present
+            pos += present
+        }
+        i += 4
+    }
+    let used = std.num.min(i, stop)
+    for k in used..std.num.max(stop, needed) { lines[k] = 0.0 }
+    pos = std.num.min(start + g.bits, total)
+
+    let from = 0u64
+    for band in 0..bands {
+        if from >= used { break }
+        let until = std.num.min(ends[band], LINES)
+        for k in from..until { lines[k] = lines[k] * gains[band] }
+        from = until
+    }
+}
+
+/// Undo mid/side coding of `lines[from..to]`.
+priv fn rotate(mut left: [f32], mut right: [f32], from: u64, to: u64) {
+    for i in from..to {
+        let mid = left[i] * 0.70710678f32
+        let side = right[i] * 0.70710678f32
+        left[i] = mid + side
+        right[i] = mid - side
+    }
+}
+
+/// Intensity stereo: above the right channel's last nonzero band, its scale factors say how to pan the
+/// left channel's lines. Below, the frame may still use mid/side.
+priv fn joint_stereo(h: FrameHeader, side: Granule, scale: [u8; 40], mut left: [f32], mut right: [f32]) {
+    let (long_end, short_start) = side.layout(h.rate_index)
+    let limit: u8 = if h.lsf { 16 } else { 7 }
+    let end = LINES
+    let seen: [bool; 3] = [false; 3]
+    for up in 0..13 - short_start {
+        let band = 12 - up
+        let width = SHORT_BANDS[h.rate_index][band].to_u64()
+        // The last band has no scale factors and borrows its neighbour's.
+        let factors = long_end + (std.num.min(band, 11) - short_start) * 3
+        for back in 0..3 {
+            let window = 2 - back
+            let from = end - width
+            pan(h, side, scale[factors + window], limit, mut seen[window], mut left, mut right, from, end)
+            end = from
+        }
+    }
+    let found = seen[0] || seen[1] || seen[2]
+    for up in 0..long_end {
+        let band = long_end - 1 - up
+        let from = end - LONG_BANDS[h.rate_index][band].to_u64()
+        pan(h, side, scale[std.num.min(band, 20)], limit, mut found, mut left, mut right, from, end)
+        end = from
+    }
+}
+
+priv fn pan(
+    h: FrameHeader, side: Granule, position: u8, limit: u8, mut found: bool,
+    mut left: [f32], mut right: [f32], from: u64, to: u64,
+) {
+    if !found {
+        for i in from..to { if right[i] != 0.0 { found = true } }
+    }
+    if found || position >= limit {
+        if h.mid_side { rotate(mut left, mut right, from, to) }
+        return
+    }
+    let (l, r) = if h.lsf {
+        let step = ((position.to_u64() + 1) / 2).to_f64() * (if (side.scale_bits & 1) == 1 { 0.5 } else { 0.25 })
+        let quiet = std.f64.exp2(-step)
+        if position % 2 == 1 { (quiet, 1.0f64) } else { (1.0f64, quiet) }
+    } else if position == 6 {
+        (1.0f64, 0.0f64)
+    } else {
+        let ratio = std.f64.tan(position.to_f64() * std.f64.PI / 12.0)
+        (ratio / (1.0 + ratio), 1.0 / (1.0 + ratio))
+    }
+    for i in from..to {
+        let x = left[i]
+        left[i] = x * l.to_f32()
+        right[i] = x * r.to_f32()
+    }
+}
+
+/// Put short blocks in frequency order and undo the encoder's alias reduction.
+priv fn Mp3Decoder.shape_lines(mut d: Mp3Decoder, g: Granule, rate_index: u64) {
+    let boundaries = std.num.min(d.bands, 31)
+    if g.block_type == 2 {
+        let (_, short_start) = g.layout(rate_index)
+        let at: u64 = if !g.mixed { 0 } else if rate_index == 8 { 72 } else { 36 }
+        let sorted: [f32; 576] = [0.0; 576]
+        for band in short_start..13 {
+            let width = SHORT_BANDS[rate_index][band].to_u64()
+            if at >= d.bands * SUBBAND + SUBBAND { break }
+            for i in 0..width {
+                for window in 0..3 { sorted[i * 3 + window] = d.lines[at + window * width + i] }
+            }
+            for i in 0..width * 3 { d.lines[at + i] = sorted[i] }
+            at += width * 3
+        }
+        if !g.mixed { return }
+        boundaries = 1
+    }
+    for band in 1..boundaries + 1 {
+        let edge = band * SUBBAND
+        for j in 0..8 {
+            let below = d.lines[edge - 1 - j]
+            let above = d.lines[edge + j]
+            d.lines[edge - 1 - j] = below * ALIAS[0][j] - above * ALIAS[1][j]
+            d.lines[edge + j] = below * ALIAS[1][j] + above * ALIAS[0][j]
+        }
+    }
+}
+
+/// The windowed inverse MDCT of eight subbands at once.
+@inline(always)
+@overflow(wrap)
+priv fn imdct(x: [simd<f32, 8>; 18], block_type: u64) -> [simd<f32, 8>; 36] {
+    let zero = std.simd.f32x8.splat(0.0)
+    let y: [simd<f32, 8>; 36] = [zero; 36]
+    let window = WINDOWS[block_type]
+    if block_type != 2 {
+        for i in 0..18 {
+            let sum = zero
+            for k in 0..18 { sum = std.simd.f32x8.fma(x[k], std.simd.f32x8.splat(LONG_BASIS[i][k]), sum) }
+            y[i + 9] = sum
+        }
+        for i in 0..9 {
+            y[i] = -y[17 - i]
+            y[35 - i] = y[18 + i]
+        }
+        for i in 0..36 { y[i] = y[i] * std.simd.f32x8.splat(window[i]) }
+        return y
+    }
+    for w in 0..3 {
+        let part: [simd<f32, 8>; 12] = [zero; 12]
+        for i in 0..6 {
+            let sum = zero
+            for k in 0..6 { sum = std.simd.f32x8.fma(x[k * 3 + w], std.simd.f32x8.splat(SHORT_BASIS[i][k]), sum) }
+            part[i + 3] = sum
+        }
+        for i in 0..3 {
+            part[i] = -part[5 - i]
+            part[11 - i] = part[6 + i]
+        }
+        for i in 0..12 {
+            let at = 6 + w * 6 + i
+            y[at] = std.simd.f32x8.fma(part[i], std.simd.f32x8.splat(window[i]), y[at])
+        }
+    }
+    y
+}
+
+/// Transform `lines` into 18 slots of subband samples, overlapping with the previous granule. With
+/// `add`, contribute a second channel to the same granule instead.
+@overflow(wrap)
+priv fn Mp3Decoder.inverse_mdct(mut d: Mp3Decoder, g: Granule, add: bool) {
+    // Every other sample of every other subband is negated.
+    let one = 1.0f32
+    let flip = std.simd.f32x8.from_array([one, -one, one, -one, one, -one, one, -one])
+    let width = d.groups * 8
+    for group in 0..d.groups {
+        let x: [simd<f32, 8>; 18] = [flip; 18]
+        let base = group * 8 * SUBBAND
+        for k in 0..18 {
+            let at = base + k
+            x[k] = std.simd.f32x8.from_array([
+                d.lines[at], d.lines[at + 18], d.lines[at + 36], d.lines[at + 54],
+                d.lines[at + 72], d.lines[at + 90], d.lines[at + 108], d.lines[at + 126],
+            ])
+        }
+        let y = imdct(x, g.block_type)
+        if g.mixed && group == 0 {
+            let normal = imdct(x, 0)
+            let low = std.simd.f32x8.from_array([one, one, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) > std.simd.f32x8.splat(0.5)
+            for i in 0..36 { y[i] = std.simd.f32x8.select(low, normal[i], y[i]) }
+        }
+        for i in 0..18 {
+            let at = i * d.groups + group
+            let sign = if i % 2 == 1 { flip } else { std.simd.f32x8.splat(1.0) }
+            if add {
+                let sum = std.simd.f32x8.fma(y[i], sign, std.simd.f32x8.load_slice(d.subbands, i * width + group * 8))
+                sum.store_slice(mut d.subbands, i * width + group * 8)
+                d.overlap[at] = d.overlap[at] + y[i + 18]
+            } else {
+                let sum = (y[i] + d.overlap[at]) * sign
+                sum.store_slice(mut d.subbands, i * width + group * 8)
+                d.overlap[at] = y[i + 18]
+            }
+        }
+    }
+}
+
+/// The polyphase filter bank: 18 slots of subband samples to 576 samples of audio.
+@overflow(wrap)
+priv fn Mp3Decoder.synthesize(mut d: Mp3Decoder, mut out: Vec<f32>) {
+    let width = d.groups * 8
+    if d.direct {
+        d.filter.push(d.subbands, width, mut out)
+        return
+    }
+    if d.ring_at < SUBBAND * 64 {
+        // Only the last fifteen slots are still needed.
+        d.ring.copy_within(RING_SLOTS * 64 + 64, d.ring_at, 15 * 64)
+        d.ring_at = RING_SLOTS * 64 + 64
+    }
+    let from = out.len()
+    out.append_copy(d.silence)
+    let audio = out.slice_mut(from, from + 576)
+    for slot in 0..18 {
+        d.ring_at -= 64
+        matrix(d.subbands[slot * width..slot * width + d.bands], mut d.ring.slice_mut(d.ring_at, d.ring_at + 64))
+        window_slot(d.ring[d.ring_at..d.ring_at + 1024], mut audio[slot * 32..slot * 32 + 32])
+    }
+}
+
+/// One slot of every subband into the 64 phases of the synthesis ring.
+@inline(always)
+@overflow(wrap)
+priv fn matrix(bands: [f32], mut phases: [f32]) {
+    assert phases.len() == 64 && bands.len() <= 32
+    let sums: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+    for band in 0..bands.len() {
+        let x = std.simd.f32x8.splat(bands[band])
+        for i in 0..8 {
+            sums[i] = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(MATRIXING[band], i * 8), sums[i])
+        }
+    }
+    for i in 0..8 { sums[i].store_slice(mut phases, i * 8) }
+}
+
+/// Thirty-two samples from sixteen slots of history, newest first.
+@inline(always)
+@overflow(wrap)
+priv fn window_slot(ring: [f32], mut audio: [f32]) {
+    assert ring.len() == 1024 && audio.len() == 32
+    let even: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    let odd = even
+    for i in 0..8 {
+        for j in 0..4 {
+            let at = i * 64 + j * 8
+            let newer = std.simd.f32x8.load_slice(ring, i * 128 + j * 8)
+            let older = std.simd.f32x8.load_slice(ring, i * 128 + 96 + j * 8)
+            even[j] = std.simd.f32x8.fma(newer, std.simd.f32x8.load_slice(SYNTHESIS_WINDOW, at), even[j])
+            odd[j] = std.simd.f32x8.fma(older, std.simd.f32x8.load_slice(SYNTHESIS_WINDOW, at + 32), odd[j])
+        }
+    }
+    for j in 0..4 { (even[j] + odd[j]).store_slice(mut audio, j * 8) }
+}
+
+/// The 512 samples that the filter bank makes of a single 1.0 in `band`.
+fn impulse_response(band: u64, mut response: [f32]) {
+    let ring = std.Vec.filled(32 * 64, 0.0f32)
+    let bands: [f32; 32] = [0.0; 32]
+    bands[band] = 1.0
+    matrix(bands, mut ring.slice_mut(16 * 64, 17 * 64))
+    for slot in 0..16 {
+        let newest = (16 - slot) * 64
+        window_slot(ring[newest..newest + 1024], mut response[slot * 32..slot * 32 + 32])
+    }
+}

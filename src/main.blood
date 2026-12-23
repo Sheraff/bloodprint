@@ -1,0 +1,434 @@
+/// A drop-in replacement for `fpcalc`: same options, same output, same exit codes.
+namespace bloodprint
+
+priv const VERSION: str = "0.1.0"
+
+priv const HELP: str = """
+    Usage: fpcalc [OPTIONS] FILE [FILE...]
+
+    Generate fingerprints from audio files/streams.
+
+    Options:
+      -format NAME   Set the input format name
+      -rate NUM      Set the sample rate of the input audio
+      -channels NUM  Set the number of channels in the input audio
+      -length SECS   Restrict the duration of the processed input audio (default 120)
+      -chunk SECS    Split the input audio into chunks of this duration
+      -algorithm NUM Set the algorithm method (default 2)
+      -overlap       Overlap the chunks slightly to make sure audio on the edges is fingerprinted
+      -ts            Output UNIX timestamps for chunked results, useful when fingerprinting real-time audio stream
+      -raw           Output fingerprints in the uncompressed format
+      -signed        Change the uncompressed format from unsigned integers to signed (for pg_acoustid compatibility)
+      -json          Print the output in JSON format
+      -text          Print the output in text format
+      -plain         Print the just the fingerprint in text format
+      -version       Print version information
+
+    MP3, FLAC and WAV are decoded natively. For other formats, set FPCALC_FALLBACK to the path of an
+    original fpcalc to hand them over to, or have ffmpeg in PATH.
+    """
+
+@derive(Copy, Eq)
+priv enum Format { Text, Json, Plain }
+
+priv struct Options {
+    files: Vec<std.path.OsPath> = []
+    /// The arguments that were not files, to pass on.
+    flags: Vec<std.bytes.Bytes> = []
+    hints: InputHints = InputHints { format: "", rate: 0, channels: 0 }
+    length: f64 = 120.0
+    chunk: f64 = 0.0
+    algorithm: Algorithm = .Test2
+    overlap: bool = false
+    timestamps: bool = false
+    raw: bool = false
+    signed: bool = false
+    format: Format = .Text
+    ignore_errors: bool = false
+}
+
+/// Why the program stops: a message for standard error, or text for standard output, and the exit code.
+priv struct Stop {
+    text: str
+    code: u8
+}
+
+priv fn usage_error(text: str) -> Stop { Stop { text: "ERROR: $text", code: 2 } }
+
+/// The number at the start of `text`, or zero, like C's `atof`.
+priv fn leading_number(text: str) -> f64 {
+    let end = text.len()
+    while end > 0 {
+        let number = try std.num.parse_f64(text[0..end])
+        if number is .Ok(x) { return x }
+        end -= 1
+    }
+    0.0
+}
+
+priv fn parse_options(args: Vec<std.bytes.Bytes>) -> Options fails { Stop } {
+    let o = Options {}
+    let i = 0u64
+    while i < args.len() {
+        // File names need not be valid UTF-8; options are.
+        let raw = args[i].clone()
+        let arg = std.text.from_utf8_lossy(raw)
+        i += 1
+        if arg == "--" {
+            while i < args.len() {
+                o.files.push(std.path.OsPath.from_bytes(args[i]))
+                i += 1
+            }
+            break
+        }
+        let known = match arg {
+            "-text" => { o.format = .Text; true },
+            "-json" => { o.format = .Json; true },
+            "-plain" => { o.format = .Plain; true },
+            "-overlap" => { o.overlap = true; true },
+            "-ts" => { o.timestamps = true; true },
+            "-raw" => { o.raw = true; true },
+            "-signed" => { o.signed = true; true },
+            "-ignore-errors" => { o.ignore_errors = true; true },
+            "-v" | "-version" => { fail Stop { text: "fpcalc version 1.6.2 (bloodprint $VERSION)\n", code: 0 } },
+            "-h" | "-help" | "--help" => { fail Stop { text: HELP.clone(), code: 0 } },
+            _ => false,
+        }
+        if known {
+            o.flags.push(raw)
+            continue
+        }
+        if i < args.len() {
+            let value = std.text.from_utf8_lossy(args[i])
+            let taken = match arg {
+                "-format" | "-f" => { o.hints.format = value; true },
+                "-channels" | "-c" => {
+                    let n = leading_number(value)
+                    if n < 1.0 { fail usage_error("The argument for $arg must be a non-zero positive number") }
+                    o.hints.channels = n.to_u64()
+                    true
+                },
+                "-rate" | "-r" => {
+                    let n = leading_number(value)
+                    if n < 0.0 { fail usage_error("The argument for $arg must be a positive number") }
+                    o.hints.rate = n.to_u64()
+                    true
+                },
+                "-length" | "-t" => {
+                    o.length = leading_number(value)
+                    if o.length < 0.0 { fail usage_error("The argument for $arg must be a positive number") }
+                    true
+                },
+                "-chunk" => {
+                    o.chunk = leading_number(value)
+                    if o.chunk < 0.0 { fail usage_error("The argument for $arg must be a positive number") }
+                    true
+                },
+                "-algorithm" | "-a" => {
+                    let n = leading_number(value).to_u64()
+                    if n < 1 { fail usage_error("The argument for $arg must be 1 - 5") }
+                    let .Some(a) = Algorithm.from_id(n - 1) else { fail usage_error("The argument for $arg must be 1 - 5") }
+                    o.algorithm = a
+                    true
+                },
+                _ => false,
+            }
+            if taken {
+                o.flags.push(raw)
+                o.flags.push(args[i].clone())
+                i += 1
+                continue
+            }
+        }
+        if arg.len() > 1 && arg.starts_with("-") { fail usage_error("Unknown option $arg") }
+        o.files.push(std.path.OsPath.from_bytes(raw))
+    }
+    if o.files.is_empty() { fail usage_error("No input files") }
+    o
+}
+
+/// Cuts the audio of one file into chunks and prints their fingerprints.
+priv struct Session {
+    fingerprinter: Fingerprinter
+    /// Samples left before `-length` is reached; `None` for no limit.
+    remaining: Option<u64>
+    /// Samples per chunk; zero for a single result.
+    chunk_limit: u64
+    /// While chunks overlap, the first is longer by the delay before items come out.
+    extra: u64
+    overlap: f64
+    filled: u64
+    first: bool = true
+    timestamp: f64
+    /// Of the whole file, in seconds.
+    duration: f64 = 0.0
+}
+
+priv fn wall_clock() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1e9 }
+
+priv fn Session.new(o: Options) -> Session needs { std.sys.Clock } fails { Stop } {
+    let chunk_limit = (o.chunk * SAMPLE_RATE.to_f64()).to_u64()
+    let overlapping = chunk_limit > 0 && o.overlap
+    let delay = o.algorithm.delay()
+    Session {
+        fingerprinter: new_fingerprinter(o.algorithm)?
+        remaining: if o.length * 11025.0 >= 1.0 { .Some((o.length * 11025.0).to_u64()) } else { .None }
+        chunk_limit
+        extra: if overlapping { delay } else { 0 }
+        overlap: if overlapping { (delay * 1000 / SAMPLE_RATE).to_f64() / 1000.0 } else { 0.0 }
+        filled: 0
+        timestamp: if o.timestamps { wall_clock() } else { 0.0 }
+    }
+}
+
+priv fn new_fingerprinter(a: Algorithm) -> Fingerprinter fails { Stop } {
+    Fingerprinter.new(a, SAMPLE_RATE, 1) catch { _ => { fail usage_error("Could not initialize the fingerprinting process") } }
+}
+
+/// Add audio, printing every chunk it completes. `false` once `-length` is reached.
+priv fn Session.feed(mut s: Session, o: Options, samples: [i16]) -> bool
+needs { std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let rest = samples
+    let more = true
+    if s.remaining is .Some(left) {
+        if rest.len() > left {
+            rest = rest[0..left]
+            more = false
+        }
+        s.remaining = .Some(left - rest.len())
+    }
+    while s.chunk_limit > 0 && rest.len() > s.chunk_limit + s.extra - s.filled {
+        let part = s.chunk_limit + s.extra - s.filled
+        s.fingerprinter.feed(rest[0..part])
+        s.filled += part
+        rest = rest[part..rest.len()]
+        s.fingerprinter.finish()
+        let seconds = s.report(o)?
+        if o.timestamps { s.timestamp = wall_clock() } else { s.timestamp += seconds }
+        if o.overlap {
+            s.fingerprinter.clear_items()
+            s.timestamp -= s.overlap
+        } else {
+            s.fingerprinter = new_fingerprinter(o.algorithm)?
+        }
+        s.extra = 0
+        s.first = false
+        s.filled = 0
+    }
+    s.fingerprinter.feed(rest)
+    s.filled += rest.len()
+    more
+}
+
+priv fn Session.finish(mut s: Session, o: Options) needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    s.fingerprinter.finish()
+    if s.filled > 0 {
+        let _ = s.report(o)?
+    } else if s.first {
+        fail usage_error("Not enough audio data")
+    }
+}
+
+/// Print the current chunk and return its duration in seconds.
+priv fn Session.report(s: Session, o: Options) -> f64 needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let seconds = (s.filled.to_f64() - s.extra.to_f64()) / SAMPLE_RATE.to_f64() + s.overlap
+    let items = s.fingerprinter.items()
+    if items.is_empty() {
+        if s.first { fail usage_error("Empty fingerprint") }
+        return seconds
+    }
+    let fingerprint = std.bytes.Bytes.new()
+    if o.raw {
+        for i in 0..items.len() {
+            if i > 0 { fingerprint.push_byte(',') }
+            if o.signed { fingerprint.push_i64(items[i].to_i32().to_i64()) } else { fingerprint.push_u64(items[i].to_u64()) }
+        }
+    } else {
+        let packed = s.fingerprinter.compressed() catch { _ => { fail usage_error("Could not get the fingerprinting") } }
+        fingerprint = base64_encode(packed)
+    }
+    let chunked = o.chunk != 0.0
+    let duration = if chunked { seconds } else { s.duration }
+    let out = std.bytes.Bytes.with_capacity(fingerprint.len() + 100)
+    match o.format {
+        .Text => {
+            if !s.first { out.push_str("\n") }
+            if o.timestamps { out.push_str("TIMESTAMP=${std.text.fmt_f64_fixed_ties_even(s.timestamp, 2)}\n") }
+            out.push_str("DURATION=${duration.to_u64()}\nFINGERPRINT=")
+            out.push_bytes(fingerprint)
+            out.push_str("\n")
+        },
+        .Json => {
+            out.push_str("{")
+            if chunked { out.push_str("\"timestamp\": ${std.text.fmt_f64_fixed_ties_even(s.timestamp, 2)}, ") }
+            out.push_str("\"duration\": ${std.text.fmt_f64_fixed_ties_even(duration, 2)}, \"fingerprint\": ")
+            out.push_str(if o.raw { "[" } else { "\"" })
+            out.push_bytes(fingerprint)
+            out.push_str(if o.raw { "]}\n" } else { "\"}\n" })
+        },
+        .Plain => {
+            out.push_bytes(fingerprint)
+            out.push_str("\n")
+        },
+    }
+    std.sys.Stdio.write_out(out)?
+    seconds
+}
+
+/// What the native decoders have in common.
+priv trait Source {
+    fn source_rate(d: Self) -> u64
+    fn source_ms(d: Self) -> Option<u64>
+    fn pull(mut d: Self, data: [u8], mut out: Vec<f32>) -> bool
+}
+
+priv impl Source for Mp3Decoder {
+    fn source_rate(d: Mp3Decoder) -> u64 { d.sample_rate() }
+    fn source_ms(d: Mp3Decoder) -> Option<u64> { d.duration_ms() }
+    fn pull(mut d: Mp3Decoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+}
+
+priv impl Source for FlacDecoder {
+    fn source_rate(d: FlacDecoder) -> u64 { d.sample_rate() }
+    fn source_ms(d: FlacDecoder) -> Option<u64> { d.duration_ms() }
+    fn pull(mut d: FlacDecoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+}
+
+priv impl Source for PcmDecoder {
+    fn source_rate(d: PcmDecoder) -> u64 { d.sample_rate() }
+    fn source_ms(d: PcmDecoder) -> Option<u64> { d.duration_ms() }
+    fn pull(mut d: PcmDecoder, data: [u8], mut out: Vec<f32>) -> bool { d.next(data, mut out) }
+}
+
+/// Decode, resample and fingerprint all of `data`.
+priv fn run<D: Source>(mut d: D, data: [u8], o: Options) needs { std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let session = Session.new(o)?
+    session.duration = (d.source_ms() ?? 0).to_f64() / 1000.0
+    let resampler = Downsampler.new(d.source_rate(), SAMPLE_RATE)
+    let samples: Vec<i16> = []
+    loop {
+        let more = d.pull(data, mut resampler.input)
+        if more { resampler.resample(mut samples) } else { resampler.finish(mut samples) }
+        let wanted = session.feed(o, samples)?
+        samples.clear()
+        if !more || !wanted { break }
+    }
+    session.finish(o)?
+}
+
+/// Fingerprint `data` if a native decoder understands it.
+priv fn run_native(data: [u8], o: Options) -> bool needs { std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    if o.hints.format == "s16le" {
+        let rate = if o.hints.rate == 0 { 44100 } else { o.hints.rate }
+        let channels = if o.hints.channels == 0 { 1 } else { o.hints.channels }
+        if channels > 2 || !plausible_rate(rate) { return false }
+        let d = PcmDecoder.raw_s16(data, rate, channels)
+        run(mut d, data, o)?
+        return true
+    }
+    if o.hints != (InputHints { format: "", rate: 0, channels: 0 }) { return false }
+    if FlacDecoder.open(data) is .Some(d) {
+        let owned = move d
+        run(mut owned, data, o)?
+        return true
+    }
+    if PcmDecoder.open_wav(data) is .Some(d) {
+        let owned = d
+        run(mut owned, data, o)?
+        return true
+    }
+    if Mp3Decoder.open(data) is .Some(d) {
+        let owned = move d
+        run(mut owned, data, o)?
+        return true
+    }
+    false
+}
+
+priv fn run_ffmpeg(path: str, o: Options) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let stream = FfmpegStream.open(path, o.hints) catch {
+        _ => { fail usage_error("Could not run ffmpeg, which is needed to decode this format") },
+    }
+    defer stream.close()
+    let session = Session.new(o)?
+    let samples: Vec<i16> = []
+    let any = false
+    while stream.next(mut samples)? {
+        if !any { session.duration = (stream.duration_ms() ?? 0).to_f64() / 1000.0 }
+        any = true
+        let wanted = session.feed(o, samples)?
+        samples.clear()
+        if !wanted { break }
+    }
+    if !any { fail usage_error("Could not open the input file (${stream.complaint()})") }
+    session.finish(o)?
+}
+
+/// Let the original `fpcalc` at `program` print the result for `path`.
+priv fn run_original(program: str, path: std.path.OsPath, o: Options)
+needs { std.sys.Process, std.sys.Env } fails { Stop } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))]
+    for flag in o.flags { argv.push(flag.clone()) }
+    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str("--")))
+    argv.push(path.clone().into_bytes())
+    let command = std.sys.RawCommand.new(move argv)
+    // Without the variable, a fallback that is this very program gives up instead of recursing.
+    command.env = .Some(std.sys.Env.snapshot().unset(FALLBACK))
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let exit = std.sys.run_raw_inherit(command, options) catch {
+        _ => { fail usage_error("Could not run $program, named by $FALLBACK") },
+    }
+    match exit {
+        .Code { code: 0 } => {},
+        .Code { code } => { fail Stop { text: "", code } },
+        _ => { fail usage_error("$program was killed") },
+    }
+}
+
+/// The environment variable that names an original `fpcalc`.
+priv const FALLBACK: str = "FPCALC_FALLBACK"
+
+priv fn process(path: std.path.OsPath, o: Options)
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let name = path.to_str_lossy()
+    if name != "-" && !name.contains("://") {
+        let fd = std.sys.Fs.open_os(path, .Read) catch {
+            std.sys.IoError { kind: .Denied, .. } => { fail usage_error("Could not open the input file (Permission denied)") },
+            _ => { fail usage_error("Could not open the input file (No such file or directory)") },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        // Pipes and devices cannot be mapped, but the fallbacks can read those.
+        let mapped = try std.sys.Fs.mmap_ro_fd(fd)
+        if move mapped is .Ok(map) {
+            defer { map.close() catch { _ => () } }
+            if run_native(map.view_of(), o)? { return }
+        }
+    }
+    if std.sys.Env.var_non_empty(FALLBACK) is .Some(program) {
+        run_original(program, path, o)?
+        return
+    }
+    if !path.is_valid_utf8() { fail usage_error("Could not pass a file name that is not UTF-8 to ffmpeg") }
+    run_ffmpeg(name, o)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let options = parse_options(std.os.args_bytes())?
+        for path in options.files { process(path, options)? }
+        0
+    } catch {
+        Stop { text, code } => {
+            if code == 0 {
+                std.sys.Stdio.write_out(text) catch { _ => () }
+            } else if text.len() > 0 {
+                std.sys.Stdio.eprintln(text)
+            }
+            code
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("ERROR: Input or output failed ($path)")
+            2
+        },
+    }
+}

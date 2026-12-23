@@ -1,0 +1,95 @@
+/// From subband samples of 44.1 kHz audio straight to 11025 Hz.
+///
+/// The usual route is a polyphase filter bank that turns each slot of 32 subband samples into 32 audio
+/// samples, then a resampling filter that keeps one in four. Both are linear, and since 32 is a multiple
+/// of four, their composition is the same for every slot: eight outputs, each a weighted sum of the
+/// last sixteen slots. (Exactly, two earlier and two later slots also contribute, but more than 100 dB
+/// below the others.) `DirectFilter` precomputes those weights by sending impulses down the usual
+/// route, and so replaces some 220 vector operations per slot by about 100.
+namespace bloodprint
+
+const DIRECT_RATE: u64 = 44100
+const DIRECT_BANDS: u64 = 6
+priv const DIRECT_TAPS: u64 = 16
+priv const HISTORY: u64 = 512
+
+struct DirectFilter {
+    /// `weights[t * DIRECT_BANDS + band]`: what the subband sample `t` slots back adds to the outputs.
+    weights: Vec<simd<f32, 8>>
+    /// Slots of `DIRECT_BANDS` subband samples, oldest first; `len` of them are filled.
+    history: Vec<f32>
+    len: u64
+    /// 144 zeros, to extend outputs with.
+    blank: Vec<f32>
+}
+
+/// `phase` is which sample of every four the resampler keeps.
+fn DirectFilter.new(phase: u64) -> DirectFilter {
+    let resampler = Downsampler.new(DIRECT_RATE, SAMPLE_RATE)
+    let taps = resampler.taps
+    let before = (taps - 1) / 2
+    let weights = std.Vec.filled(DIRECT_TAPS * DIRECT_BANDS, std.simd.f32x8.splat(0.0))
+    for band in 0..DIRECT_BANDS {
+        // Zeros on both sides save the inner loop from checking for the ends.
+        let response = std.Vec.filled(1024, 0.0f32)
+        impulse_response(band, mut response.slice_mut(256, 768))
+        for t in 0..DIRECT_TAPS {
+            let row: [f32; 8] = [0.0; 8]
+            for m in 0..8 {
+                let start = 256 + t * 32 + phase + m * 4 - before
+                row[m] = dot(response[start..start + resampler.stride], resampler.bank[0..resampler.stride])
+            }
+            weights[t * DIRECT_BANDS + band] = std.simd.f32x8.from_array(row)
+        }
+    }
+    let history = std.Vec.filled(HISTORY * DIRECT_BANDS, 0.0f32)
+    DirectFilter { weights, history, len: DIRECT_TAPS, blank: std.Vec.filled(144, 0.0f32) }
+}
+
+/// Turn eighteen slots of `width` subband samples into 144 samples appended to `out`.
+@overflow(wrap)
+fn DirectFilter.push(mut f: DirectFilter, subbands: [f32], width: u64, mut out: Vec<f32>) {
+    if f.len + 18 > HISTORY {
+        let keep = DIRECT_TAPS * DIRECT_BANDS
+        f.history.copy_within(0, f.len * DIRECT_BANDS - keep, keep)
+        f.len = DIRECT_TAPS
+    }
+    let at = f.len * DIRECT_BANDS
+    for slot in 0..18 {
+        for band in 0..DIRECT_BANDS { f.history[at + slot * DIRECT_BANDS + band] = subbands[slot * width + band] }
+    }
+    let from = f.len + 1 - DIRECT_TAPS
+    f.len += 18
+    let start = out.len()
+    out.append_copy(f.blank)
+    let audio = out.slice_mut(start, start + 144)
+    for pair in 0..9 {
+        let first = (from + pair * 2) * DIRECT_BANDS
+        let window = f.history[first..first + (DIRECT_TAPS + 1) * DIRECT_BANDS]
+        let (a, b) = weigh_two(window, f.weights)
+        a.store_slice(mut audio, pair * 16)
+        b.store_slice(mut audio, pair * 16 + 8)
+    }
+}
+
+/// The outputs of two consecutive slots. Doing two at once keeps twelve independent sums in flight,
+/// which hides the latency of the additions.
+@inline(always)
+@overflow(wrap)
+priv fn weigh_two(window: [f32], weights: [simd<f32, 8>]) -> (simd<f32, 8>, simd<f32, 8>) {
+    assert window.len() == (DIRECT_TAPS + 1) * DIRECT_BANDS && weights.len() == DIRECT_TAPS * DIRECT_BANDS
+    let a: [simd<f32, 8>; 6] = [std.simd.f32x8.splat(0.0); 6]
+    let b = a
+    for t in 0..DIRECT_TAPS {
+        let older = (DIRECT_TAPS - 1 - t) * DIRECT_BANDS
+        for band in 0..DIRECT_BANDS {
+            let w = weights[t * DIRECT_BANDS + band]
+            a[band] = std.simd.f32x8.fma(std.simd.f32x8.splat(window[older + band]), w, a[band])
+            b[band] = std.simd.f32x8.fma(std.simd.f32x8.splat(window[older + DIRECT_BANDS + band]), w, b[band])
+        }
+    }
+    (
+        (a[0] + a[1]) + (a[2] + a[3]) + (a[4] + a[5]),
+        (b[0] + b[1]) + (b[2] + b[3]) + (b[4] + b[5]),
+    )
+}

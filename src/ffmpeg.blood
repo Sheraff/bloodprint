@@ -1,0 +1,104 @@
+/// Every other format, by way of the `ffmpeg` program.
+///
+/// FFmpeg is asked for exactly the conversion `fpcalc` sets up through the library, so given the same
+/// FFmpeg version the fingerprints are identical.
+namespace bloodprint
+
+priv const RESAMPLE: str = "aresample=11025:resampler=swr:filter_size=16:phase_shift=8:linear_interp=1:cutoff=0.8:ochl=mono:osf=s16"
+
+/// How the user described input that does not describe itself.
+@derive(Eq)
+pub struct InputHints {
+    pub format: str
+    /// Zero when not given.
+    pub rate: u64
+    pub channels: u64
+}
+
+/// A running `ffmpeg` that writes mono 16-bit audio at `SAMPLE_RATE`.
+pub linear struct FfmpegStream {
+    priv child: std.sys.IoChild
+    priv buffer: std.bytes.Bytes
+    priv log: std.bytes.Bytes
+}
+
+/// Decode `path`, or standard input for `-`.
+pub fn FfmpegStream.open(path: str, hints: InputHints) -> FfmpegStream needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-hide_banner", "-nostats", "-v", "info"]
+    if hints.format.len() > 0 {
+        args.push("-f")
+        args.push(hints.format.clone())
+    }
+    if hints.rate > 0 {
+        args.push("-ar")
+        args.push("${hints.rate}")
+    }
+    if hints.channels > 0 {
+        args.push("-ac")
+        args.push("${hints.channels}")
+    }
+    args.push("-i")
+    // The prefix keeps names with a colon from being read as protocols; real URLs are left alone.
+    args.push(if path == "-" { "pipe:0" } else if path.contains("://") { path.clone() } else { "file:$path" })
+    for arg in ["-vn", "-sn", "-dn", "-af", RESAMPLE, "-f", "s16le", "pipe:1"] { args.push(arg.clone()) }
+    let command = std.sys.command("ffmpeg")
+    command.args = args
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = if path == "-" { .Inherit } else { .Null }
+    let child = std.sys.spawn_io(command, options)?
+    FfmpegStream { child, buffer: std.bytes.Bytes.new(), log: std.bytes.Bytes.new() }
+}
+
+/// Append audio to `out` as it arrives; `false` once there is no more.
+pub fn FfmpegStream.next(mut s: FfmpegStream, mut out: Vec<i16>) -> bool fails { std.sys.IoError } {
+    loop {
+        if s.child.read_stdout_some(mut s.buffer)? == 0 { return false }
+        let whole = s.buffer.len() / 2
+        if whole == 0 { continue }
+        let bytes = s.buffer.view_of()
+        for i in 0..whole { out.push(std.bytes.load_u16_le(bytes, i * 2).to_i16()) }
+        s.buffer.consume(whole * 2)
+        return true
+    }
+}
+
+/// Everything FFmpeg has said so far. It describes its input before it writes any audio.
+priv fn FfmpegStream.messages(mut s: FfmpegStream) -> str {
+    loop {
+        let got = s.child.read_stderr_within(mut s.log, 0) catch { _ => 0 }
+        if got == 0 { break }
+    }
+    std.text.from_utf8_lossy(s.log)
+}
+
+/// The duration of the input, in the hundredths of a second that FFmpeg prints. Call it after `next`.
+pub fn FfmpegStream.duration_ms(mut s: FfmpegStream) -> Option<u64> { parse_duration(s.messages()) }
+
+/// The last thing FFmpeg said, which is the reason if it failed.
+pub fn FfmpegStream.complaint(mut s: FfmpegStream) -> str {
+    let last = ""
+    for line in s.messages().lines() { if line.len() > 0 { last = line.clone() } }
+    last
+}
+
+pub fn FfmpegStream.close(move s: FfmpegStream) needs { std.sys.Process } {
+    let FfmpegStream { child, .. } = move s
+    child.abort()
+}
+
+/// Read `Duration: 01:02:03.45` from FFmpeg's description of its input.
+priv fn parse_duration(log: str) -> Option<u64> {
+    let text: [u8] = log
+    let label = "Duration: "
+    let at = std.bytes.find(text, 0, text.len(), label) + label.len()
+    if at + 11 > text.len() { return .None }
+    let total = 0u64
+    let weights: [u64; 11] = [36_000_000, 3_600_000, 0, 600_000, 60_000, 0, 10_000, 1_000, 0, 100, 10]
+    for i in 0..11 {
+        let c = text[at + i]
+        if weights[i] == 0 { continue }
+        if c < '0' || c > '9' { return .None }
+        total += (c - '0').to_u64() * weights[i]
+    }
+    .Some(total)
+}

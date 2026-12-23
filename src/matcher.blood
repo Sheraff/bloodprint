@@ -1,0 +1,154 @@
+/// Finding the stretches two fingerprints have in common.
+namespace bloodprint
+
+/// `items` consecutive items of two fingerprints that match.
+@derive(Copy, Show)
+pub struct Segment {
+    /// Where it starts in each fingerprint.
+    pub first: u64
+    pub second: u64
+    pub items: u64
+    /// The mean number of differing bits per item: 0 for identical audio, about 16 for unrelated.
+    pub score: f64
+}
+
+/// Segments that differ by more bits per item than this do not match.
+pub const MATCH_THRESHOLD: f64 = 10.0
+
+/// Alignment votes compare this many leading bits.
+priv const ALIGN_BITS: u32 = 12
+priv const OFFSET_MASK: u32 = 0x7_ffff
+priv const FROM_SECOND: u32 = 0x8_0000
+
+/// The time from the start of the audio to item `index`, in seconds.
+pub fn item_time(algorithm: Algorithm, index: u64) -> f64 {
+    (algorithm.hop() * index).to_f64() / SAMPLE_RATE.to_f64()
+}
+
+/// Matching segments at the best alignment of the two fingerprints, in order. Empty if nothing aligns, or
+/// if a fingerprint has more than about 520,000 items (18 hours).
+pub fn find_matches(first: [u32], second: [u32]) -> Vec<Segment> {
+    let limit = OFFSET_MASK.to_u64() - 1
+    if first.len() >= limit || second.len() >= limit { return [] }
+    let .Some(shift) = best_alignment(first, second) else { return [] }
+    let from = if shift > second.len() { shift - second.len() } else { 0 }
+    let to = if shift < second.len() { second.len() - shift } else { 0 }
+    let n = std.num.min(first.len() - from, second.len() - to)
+
+    // Cut where the smoothed error rate changes fastest, then keep the pieces with a low one. A little noise
+    // keeps plateaus from having ties for the steepest point.
+    let errors = Vec.with_capacity<f32>(n)
+    let noise = 1u32
+    for i in 0..n {
+        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223)
+        let bits = (first[from + i] ^ second[to + i]).popcount().to_f32()
+        errors.push(bits + (noise >> 8).to_f32() * (0.001 / 16777216.0))
+    }
+    let slopes = gradient(smooth(errors.clone()))
+    let cuts: Vec<u64> = []
+    for i in 1..std.num.max(n, 2) - 1 {
+        let here = slopes[i]
+        if here > 0.15 && here >= slopes[i - 1] && here >= slopes[i + 1] {
+            if cuts.is_empty() || cuts[cuts.len() - 1] + 1 < i { cuts.push(i) }
+        }
+    }
+    cuts.push(n)
+
+    let segments: Vec<Segment> = []
+    let begin = 0u64
+    for end in cuts {
+        let sum = 0.0
+        for error in errors[begin..end] { sum += error.to_f64() }
+        let items = end - begin
+        let score = sum / items.to_f64()
+        if score < MATCH_THRESHOLD {
+            let next = Segment { first: from + begin, second: to + begin, items, score }
+            let last = segments.len()
+            // Neighbours of like quality are one segment.
+            if last > 0 && (segments[last - 1].score - score).abs() < 0.7 {
+                segments[last - 1] = join(segments[last - 1], next)
+            } else {
+                segments.push(next)
+            }
+        }
+        begin = end
+    }
+    segments
+}
+
+priv fn join(a: Segment, b: Segment) -> Segment {
+    let items = a.items + b.items
+    let score = (a.score * a.items.to_f64() + b.score * b.items.to_f64()) / items.to_f64()
+    Segment { first: a.first, second: a.second, items, score }
+}
+
+/// The most common value of `i - j + second.len()` over items `first[i]` and `second[j]` that agree in their
+/// leading bits, among those that occur more than once.
+priv fn best_alignment(first: [u32], second: [u32]) -> Option<u64> {
+    let high = ~((1u32 << (32 - ALIGN_BITS)) - 1)
+    let entries = Vec.with_capacity<u32>(first.len() + second.len())
+    for i in 0..first.len() { entries.push((first[i] & high) | i.to_u32()) }
+    for j in 0..second.len() { entries.push((second[j] & high) | FROM_SECOND | j.to_u32()) }
+    entries.sort()
+    let votes = std.Vec.filled(first.len() + second.len() + 1, 0u32)
+    // Within a run of equal bits, all entries of `first` come before those of `second`.
+    let start = 0u64
+    while start < entries.len() {
+        let end = start
+        while end < entries.len() && (entries[end] & high) == (entries[start] & high) { end += 1 }
+        for a in entries[start..end] {
+            if (a & FROM_SECOND) != 0 { break }
+            for b in entries[start..end] {
+                if (b & FROM_SECOND) != 0 {
+                    votes[(a & OFFSET_MASK).to_u64() + second.len() - (b & OFFSET_MASK).to_u64()] += 1
+                }
+            }
+        }
+        start = end
+    }
+    let best: Option<u64> = .None
+    let most = 1u32
+    for i in 0..votes.len() {
+        if votes[i] >= std.num.max(most, 2) {
+            most = votes[i]
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Approximate a Gaussian of standard deviation 8 by three box filters.
+priv fn smooth(move values: Vec<f32>) -> Vec<f32> { box_filter(box_filter(box_filter(move values, 15), 15), 17) }
+
+/// The running mean of `width` values, with the signal mirrored at both ends.
+priv fn box_filter(move values: Vec<f32>, width: u64) -> Vec<f32> {
+    let n = values.len()
+    if n == 0 { return values }
+    let before = width / 2
+    let sum = 0.0f32
+    for k in 0..width { sum += values[mirror(k, before, n)] }
+    let means = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        means.push(sum / width.to_f32())
+        sum += values[mirror(i + width, before, n)] - values[mirror(i, before, n)]
+    }
+    means
+}
+
+/// Position `k - before` of a signal of length `n` that continues with its own reflection.
+priv fn mirror(k: u64, before: u64, n: u64) -> u64 {
+    let period = 2 * n
+    let at = (k + period * (before / period + 1) - before) % period
+    if at < n { at } else { period - 1 - at }
+}
+
+/// Absolute central differences.
+priv fn gradient(values: Vec<f32>) -> Vec<f32> {
+    let n = values.len()
+    if n < 2 { return std.Vec.filled(n, 0.0f32) }
+    [
+        (values[std.num.min(i + 1, n - 1)] - values[if i == 0 { 0 } else { i - 1 }]).abs()
+            * (if i == 0 || i == n - 1 { 1.0 } else { 0.5 })
+        for i in 0..n
+    ]
+}

@@ -1,0 +1,175 @@
+/// The native decoders against reference audio, and the program as a whole.
+namespace bloodprint
+
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("tests/data/$name")? }
+
+/// The average of left and right in `test_stereo_44100.raw`.
+priv fn reference_mono() -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = load("test_stereo_44100.raw")?
+    let d = PcmDecoder.raw_s16(data, 44100, 2)
+    let out: Vec<f32> = []
+    while d.next(data, mut out) {}
+    out
+}
+
+fn largest_difference(a: [f32], b: [f32]) -> f32 {
+    let largest = 0.0f32
+    for i in 0..std.num.min(a.len(), b.len()) { largest = std.f32.max(largest, (a[i] - b[i]).abs()) }
+    largest
+}
+
+test "FLAC decodes to the original audio" {
+    provide { std.sys.Host } {
+        let want = reference_mono()?
+        for name in ["test_mid_side.flac", "test_left_side.flac"] {
+            let data = load(name)?
+            let .Some(opened) = FlacDecoder.open(data) else { fail std.sys.IoError { kind: .Invalid, path: name.clone() } }
+            let d = move opened
+            assert d.sample_rate() == 44100
+            assert d.duration_ms() == .Some(want.len() * 1000 / 44100)
+            let got: Vec<f32> = []
+            while d.next(data, mut got) {}
+            assert got.len() == want.len()
+            // Mid drops half a unit of 16-bit audio; left/side is exact.
+            assert largest_difference(got, want) <= (if name == "test_mid_side.flac" { 0.5 } else { 0.0 }) / 32768.0
+        }
+    }
+}
+
+test "FLAC decoding resumes after damage" {
+    provide { std.sys.Host } {
+        let data = load("test_left_side.flac")?
+        let clean: Vec<f32> = []
+        if FlacDecoder.open(data) is .Some(o) {
+            let d = move o
+            while d.next(data, mut clean) {}
+        }
+        for i in 20000..20400 { data[i] = 0x55 }
+        let damaged: Vec<f32> = []
+        if FlacDecoder.open(data) is .Some(o) {
+            let d = move o
+            while d.next(data, mut damaged) {}
+        }
+        // At most two frames are lost.
+        assert damaged.len() + 2 * 4608 >= clean.len()
+        let tail = 4096u64
+        assert largest_difference(
+            damaged[damaged.len() - tail..damaged.len()],
+            clean[clean.len() - tail..clean.len()],
+        ) == 0.0
+    }
+}
+
+/// Decode all of an MP3 file at 11025 Hz, by the short route or by the filter bank and the resampler.
+priv fn decode_mp3(data: [u8], direct: bool) -> Vec<i16> {
+    let out: Vec<i16> = []
+    let .Some(opened) = Mp3Decoder.open(data) else { return out }
+    let d = move opened
+    if !direct {
+        let info = stream_info(data, id3v2_size(data))
+        d.direct = false
+        d.skip = info.skip
+        d.last = info.last
+    }
+    let resampler = Downsampler.new(d.sample_rate(), SAMPLE_RATE)
+    while d.next(data, mut resampler.input) { resampler.resample(mut out) }
+    resampler.finish(mut out)
+    out
+}
+
+test "both routes from MP3 to 11025 Hz agree" {
+    provide { std.sys.Host } {
+        for name in ["test.mp3", "test_joint_stereo.mp3"] {
+            let data = load(name)?
+            let short = decode_mp3(data, true)
+            let long = decode_mp3(data, false)
+            assert short.len() == long.len()
+            // The long route mirrors the signal at its ends, the short one does not.
+            for i in 20..short.len() - 20 {
+                let difference = short[i].to_i32() - long[i].to_i32()
+                assert difference >= -2 && difference <= 2
+            }
+        }
+    }
+}
+
+test "MP3 metadata gives the exact length" {
+    provide { std.sys.Host } {
+        let data = load("test_joint_stereo.mp3")?
+        let samples = reference_mono()?.len()
+        let .Some(d) = Mp3Decoder.open(data) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        assert d.duration_ms() == .Some(samples * 1000 / 44100)
+        assert decode_mp3(data, true).len() == (samples + 3) / 4
+    }
+}
+
+test "a fingerprint survives lossy compression" {
+    provide { std.sys.Host } {
+        let original = Fingerprinter.new(.Test2, 44100, 2)?
+        let compressed = Fingerprinter.new(.Test2, SAMPLE_RATE, 1)?
+        // The recording lasts two seconds, less than one item needs.
+        for _ in 0..3 {
+            original.feed(load_audio_stereo()?)
+            compressed.feed(decode_mp3(load("test_joint_stereo.mp3")?, true))
+        }
+        original.finish()
+        compressed.finish()
+        let errors = 0u32
+        for i in 0..compressed.items().len() { errors += (original.items()[i] ^ compressed.items()[i]).popcount() }
+        assert compressed.items().len() > 10
+        assert errors.to_u64() <= compressed.items().len() / 2
+    }
+}
+
+priv fn load_audio_stereo() -> Vec<i16> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = load("test_stereo_44100.raw")?
+    [std.bytes.load_u16_le(data, i * 2).to_i16() for i in 0..data.len() / 2]
+}
+
+priv fn words(line: str) -> Vec<std.bytes.Bytes> { [std.bytes.Bytes.from_vec(std.bytes.of_str(w)) for w in line.split(" ")] }
+
+test "the program prints what fpcalc prints" {
+    provide { std.sys.Host } {
+        let data = load("test.mp3")?
+        let want = std.sys.Fs.read_text("tests/data/test.mp3.fpcalc.out")?
+        let options = parse_options(words("-raw test.mp3")) catch { _ => Options {} }
+        provide { std.sys.Stdio.Capture } {
+            assert run_native(data, options) catch { _ => false }
+            assert std.sys.Stdio.Capture.stdout_text()? == want
+        }
+    }
+}
+
+test "options are checked like fpcalc checks them" {
+    for (line, message) in [
+        ("-algorithm 6 x", "ERROR: The argument for -algorithm must be 1 - 5"),
+        ("-length -1 x", "ERROR: The argument for -length must be a positive number"),
+        ("-channels 0 x", "ERROR: The argument for -channels must be a non-zero positive number"),
+        ("-bogus x", "ERROR: Unknown option -bogus"),
+        ("-json", "ERROR: No input files"),
+    ] {
+        let result = try parse_options(words(line))
+        assert result is .Err(stop) && stop.text == message && stop.code == 2
+    }
+}
+
+test "corrupt input neither traps nor hangs" (seed: u64) {
+    provide { std.sys.Host } {
+        for name in ["test.mp3", "test_joint_stereo.mp3", "test_mid_side.flac", "test_left_side.flac"] {
+            let data = load(name)?
+            let x = (seed + 1) * 0x9e37_79b9
+            for _ in 0..200 {
+                x = x ^ (x << 13)
+                x = x ^ (x >> 7)
+                x = x ^ (x << 17)
+                data[(x >> 8) % data.len()] = x.to_u8()
+            }
+            let _ = decode_mp3(data, seed % 2 == 0)
+            if FlacDecoder.open(data) is .Some(o) {
+                let d = move o
+                let out: Vec<f32> = []
+                while d.next(data, mut out) { out.clear() }
+            }
+        }
+    }
+}

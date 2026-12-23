@@ -1,0 +1,465 @@
+/// A FLAC decoder (RFC 9639) that produces mono.
+///
+/// In mid/side frames the mid channel already is the average of left and right, short of half a unit in
+/// the last place. The side channel comes after it, so instead of decoding it, the decoder scans for the
+/// next frame header. A header carries a sync code, a sequence number and a checksum, so mistaking
+/// audio for one takes a coincidence of some 40 bits. Checksums of the audio are not verified.
+namespace bloodprint
+
+/// The bitstream makes no sense; `next` skips to the next frame.
+@derive(Copy)
+priv struct Corrupt {}
+
+@derive(Copy)
+priv struct FlacFrame {
+    /// Where the subframes start.
+    body: u64
+    block: u64
+    /// 0 to 7: that many independent channels plus one; 8 left/side, 9 side/right, 10 mid/side.
+    assignment: u64
+    bits: u64
+    /// The sequence number, and whether it counts samples rather than frames.
+    number: u64
+    variable: bool
+}
+
+pub struct FlacDecoder {
+    priv rate: u64
+    priv channels: u64
+    priv bits: u64
+    priv total: u64
+    priv at: u64
+    /// The sequence number the next frame should have.
+    priv expected: Option<u64>
+    priv left: Vec<i32>
+    priv right: Vec<i32>
+}
+
+/// `.None` if `data` is not FLAC, or uses a layout this decoder leaves to FFmpeg: more than two
+/// channels or more than 24 bits.
+pub fn FlacDecoder.open(data: [u8]) -> Option<FlacDecoder> {
+    let at = id3v2_size(data)
+    if at + 42 > data.len() || std.bytes.load_u32_be(data, at) != 0x664c6143 { return .None }
+    at += 4
+    if (data[at] & 127) != 0 { return .None }
+    let word = std.bytes.load_u64_be(data, at + 14)
+    let rate = word >> 44
+    let channels = ((word >> 41) & 7) + 1
+    let bits = ((word >> 36) & 31) + 1
+    let total = word & 0xf_ffff_ffff
+    if !plausible_rate(rate) || channels > 2 || bits > 24 { return .None }
+    loop {
+        if at + 4 > data.len() { return .None }
+        let header = std.bytes.load_u32_be(data, at)
+        at += 4 + (header & 0xff_ffff).to_u64()
+        if (header >> 31) == 1 { break }
+    }
+    .Some(FlacDecoder { rate, channels, bits, total, at, expected: .None, left: [], right: [] })
+}
+
+pub fn FlacDecoder.sample_rate(d: FlacDecoder) -> u64 { d.rate }
+
+pub fn FlacDecoder.duration_ms(d: FlacDecoder) -> Option<u64> {
+    if d.total == 0 { .None } else { .Some(d.total * 1000 / d.rate) }
+}
+
+/// Append the next frame's audio to `out`; `false` at the end.
+pub fn FlacDecoder.next(mut d: FlacDecoder, data: [u8], mut out: Vec<f32>) -> bool {
+    loop {
+        let .Some(at) = d.find_frame(data, d.at) else { return false }
+        let .Some(f) = d.parse_header(data, at) else { return false }
+        d.expected = .Some(if f.variable { f.number + f.block } else { f.number + 1 })
+        let decoded = try d.decode_frame(data, f)
+        if decoded is .Ok(end) {
+            d.at = end
+            d.mix(f, mut out)
+            return true
+        }
+        d.at = at + 1
+        d.expected = .None
+    }
+}
+
+/// The first position from `from` with a valid header, and the expected number if there is one.
+priv fn FlacDecoder.find_frame(d: FlacDecoder, data: [u8], from: u64) -> Option<u64> {
+    let at = from
+    let end = data.len()
+    while at + 1 < end {
+        at = std.bytes.find_byte(data, at, end, 0xff)
+        if at + 1 >= end { break }
+        if (data[at + 1] & 0xfe) == 0xf8 {
+            if d.parse_header(data, at) is .Some(f) {
+                if d.expected is .Some(want) {
+                    if f.number == want { return .Some(at) }
+                } else {
+                    return .Some(at)
+                }
+            }
+        }
+        at += 1
+    }
+    // The expected frame may be damaged; take whatever comes next.
+    if d.expected is .Some(_) {
+        let at = from
+        while at + 1 < end {
+            at = std.bytes.find_byte(data, at, end, 0xff)
+            if at + 1 < end && d.parse_header(data, at) is .Some(_) { return .Some(at) }
+            at += 1
+        }
+    }
+    .None
+}
+
+priv fn FlacDecoder.parse_header(d: FlacDecoder, data: [u8], at: u64) -> Option<FlacFrame> {
+    if at + 6 > data.len() || data[at] != 0xff || (data[at + 1] & 0xfe) != 0xf8 { return .None }
+    let block_code = (data[at + 2] >> 4).to_u64()
+    let rate_code = (data[at + 2] & 15).to_u64()
+    let assignment = (data[at + 3] >> 4).to_u64()
+    let bits_code = ((data[at + 3] >> 1) & 7).to_u64()
+    if block_code == 0 || rate_code == 15 || assignment > 10 || bits_code == 3 || (data[at + 3] & 1) != 0 { return .None }
+    if (if assignment >= 8 { 2 } else { assignment + 1 }) != d.channels { return .None }
+    let depths: [u64; 8] = [d.bits, 8, 12, 0, 16, 20, 24, 32]
+    // The sequence number, coded like UTF-8 but up to 36 bits.
+    let p = at + 4
+    let lead = data[p]
+    p += 1
+    let number = lead.to_u64()
+    if lead >= 0x80 {
+        let more = (~lead).leading_zeros().to_u64()
+        if more < 2 || more > 7 { return .None }
+        number = number & ((1u64 << (7 - more)) - 1)
+        for _ in 1..more {
+            if p >= data.len() || (data[p] & 0xc0) != 0x80 { return .None }
+            number = (number << 6) | (data[p] & 63).to_u64()
+            p += 1
+        }
+    }
+    if p + 5 > data.len() { return .None }
+    let block = 0u64
+    if block_code == 1 {
+        block = 192
+    } else if block_code <= 5 {
+        block = 576u64 << (block_code - 2)
+    } else if block_code == 6 {
+        block = data[p].to_u64() + 1
+        p += 1
+    } else if block_code == 7 {
+        block = (data[p].to_u64() << 8) + data[p + 1].to_u64() + 1
+        p += 2
+    } else {
+        block = 256u64 << (block_code - 8)
+    }
+    if rate_code == 12 { p += 1 }
+    if rate_code == 13 || rate_code == 14 { p += 2 }
+    let crc = 0u8
+    for i in at..p {
+        crc = crc ^ data[i]
+        for _ in 0..8 { crc = ((crc & 127) << 1) ^ (if crc >= 128 { 7 } else { 0 }) }
+    }
+    if crc != data[p] || depths[bits_code] > 24 { return .None }
+    .Some(FlacFrame {
+        body: p + 1, block, assignment, bits: depths[bits_code], number, variable: (data[at + 1] & 1) == 1,
+    })
+}
+
+/// Decode the channels needed for `mix`, returning a position at or before the next frame.
+priv fn FlacDecoder.decode_frame(mut d: FlacDecoder, data: [u8], f: FlacFrame) -> u64 fails { Corrupt } {
+    let pos = f.body * 8
+    let side_first: u64 = if f.assignment == 9 { 1 } else { 0 }
+    read_subframe(data, mut pos, f.block, f.bits + side_first, mut d.left)?
+    if f.assignment != 0 && f.assignment != 10 {
+        let side_second: u64 = if f.assignment == 8 { 1 } else { 0 }
+        read_subframe(data, mut pos, f.block, f.bits + side_second, mut d.right)?
+    }
+    (pos + 7) / 8
+}
+
+@overflow(wrap)
+priv fn FlacDecoder.mix(d: FlacDecoder, f: FlacFrame, mut out: Vec<f32>) {
+    let n = f.block
+    let whole = 1.0f32 / (1u32 << (f.bits - 1).to_u32()).to_f32()
+    let half = whole * 0.5
+    let a: [i32] = d.left[0..n]
+    out.reserve(n)
+    if f.assignment == 0 || f.assignment == 10 {
+        for x in a { out.push(x.to_f32() * whole) }
+        return
+    }
+    let b: [i32] = d.right[0..n]
+    match f.assignment {
+        8 => for i in 0..n { out.push((2 * a[i] - b[i]).to_f32() * half) },
+        9 => for i in 0..n { out.push((a[i] + 2 * b[i]).to_f32() * half) },
+        _ => for i in 0..n { out.push((a[i] + b[i]).to_f32() * half) },
+    }
+}
+
+/// The next 57 bits or more, left-aligned, with zeros past the end of the data.
+@inline(always)
+@overflow(wrap)
+priv fn window(data: [u8], pos: u64) -> u64 {
+    let at = pos >> 3
+    if at + 8 <= data.len() { peek(data, pos) } else { window_at_end(data, pos) }
+}
+
+@cold
+priv fn window_at_end(data: [u8], pos: u64) -> u64 {
+    let word = 0u64
+    for i in 0..8 {
+        let at = (pos >> 3) + i
+        word = (word << 8) | (if at < data.len() { data[at].to_u64() } else { 0 })
+    }
+    word << (pos & 7)
+}
+
+@overflow(wrap)
+priv fn read_unsigned(data: [u8], mut pos: u64, width: u64) -> u64 {
+    if width == 0 { return 0 }
+    let value = window(data, pos) >> (64 - width)
+    pos += width
+    value
+}
+
+@overflow(wrap)
+priv fn read_signed(data: [u8], mut pos: u64, width: u64) -> i32 {
+    if width == 0 { return 0 }
+    let value = window(data, pos).to_i64() >> (64 - width).to_i64()
+    pos += width
+    value.to_i32()
+}
+
+/// Decode one channel of `n` samples into `out[..n]`.
+@overflow(wrap)
+priv fn read_subframe(data: [u8], mut pos: u64, n: u64, depth: u64, mut out: Vec<i32>) fails { Corrupt } {
+    if out.len() < n { out = std.Vec.filled(n, 0i32) }
+    let header = read_unsigned(data, mut pos, 8)
+    if header >= 128 { fail Corrupt {} }
+    let kind = header >> 1
+    let wasted = 0u64
+    if (header & 1) == 1 { wasted = read_unary(data, mut pos)? + 1 }
+    if wasted >= depth { fail Corrupt {} }
+    let bits = depth - wasted
+    let samples = out.slice_mut(0, n)
+    if kind == 0 {
+        let value = read_signed(data, mut pos, bits)
+        for i in 0..n { samples[i] = value }
+    } else if kind == 1 {
+        for i in 0..n { samples[i] = read_signed(data, mut pos, bits) }
+    } else if kind >= 8 && kind <= 12 {
+        let order = kind - 8
+        if order > n { fail Corrupt {} }
+        for i in 0..order { samples[i] = read_signed(data, mut pos, bits) }
+        read_residual(data, mut pos, order, mut samples)?
+        restore_fixed(order, mut samples)
+    } else if kind >= 32 {
+        let order = kind - 31
+        if order > n { fail Corrupt {} }
+        for i in 0..order { samples[i] = read_signed(data, mut pos, bits) }
+        let precision = read_unsigned(data, mut pos, 4) + 1
+        let shift = read_signed(data, mut pos, 5)
+        if precision == 16 || shift < 0 { fail Corrupt {} }
+        let coefficients: [i32; 32] = [0; 32]
+        for i in 0..order { coefficients[i] = read_signed(data, mut pos, precision) }
+        read_residual(data, mut pos, order, mut samples)?
+        // The sum of `order` products of signed `bits` and `precision` bit numbers has to fit in 32 bits.
+        let narrow = (bits - 1) + (precision - 1) + (64 - (order - 1).leading_zeros()) <= 31
+        restore_lpc(coefficients, order, shift, narrow, mut samples)
+    } else {
+        fail Corrupt {}
+    }
+    if wasted > 0 { for i in 0..n { samples[i] = samples[i] << wasted.to_i32() } }
+}
+
+/// The number of zeros before the next one, which is consumed too.
+@overflow(wrap)
+priv fn read_unary(data: [u8], mut pos: u64) -> u64 fails { Corrupt } {
+    let zeros = 0u64
+    loop {
+        if pos >= data.len() * 8 { fail Corrupt {} }
+        let word = window(data, pos)
+        let run = word.leading_zeros()
+        if run < 57 {
+            pos += run + 1
+            return zeros + run
+        }
+        zeros += 57
+        pos += 57
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unfold(value: u64) -> i32 { ((value >> 1).to_u32() ^ (0u32 - (value & 1).to_u32())).to_i32() }
+
+/// Residuals go where the samples will be, after the first `order` of them.
+@overflow(wrap)
+priv fn read_residual(data: [u8], mut pos: u64, order: u64, mut samples: [i32]) fails { Corrupt } {
+    let method = read_unsigned(data, mut pos, 2)
+    if method > 1 { fail Corrupt {} }
+    let width = 4 + method
+    let partition_order = read_unsigned(data, mut pos, 4)
+    let size = samples.len() >> partition_order
+    if size < order || (size << partition_order) != samples.len() { fail Corrupt {} }
+    let at = order
+    for part in 0..1u64 << partition_order {
+        let until = (part + 1) * size
+        let parameter = read_unsigned(data, mut pos, width)
+        if parameter == (1u64 << width) - 1 {
+            let raw = read_unsigned(data, mut pos, 5)
+            while at < until {
+                samples[at] = read_signed(data, mut pos, raw)
+                at += 1
+            }
+            continue
+        }
+        // How many codes to expect in one load of 57 bits, at about k + 3 bits each.
+        if parameter <= 8 {
+            read_rice(data, mut pos, parameter, 4, mut samples[at..until])?
+        } else if parameter <= 13 {
+            read_rice(data, mut pos, parameter, 3, mut samples[at..until])?
+        } else {
+            read_rice(data, mut pos, parameter, 2, mut samples[at..until])?
+        }
+        at = until
+    }
+}
+
+/// Read Rice codes with `k` low bits, `group` at a time when they fit in one load.
+@inline(always)
+@overflow(wrap)
+priv fn read_rice(data: [u8], mut pos: u64, k: u64, group: u64, mut run: [i32]) fails { Corrupt } {
+    let n = run.len()
+    let at = pos
+    let i = 0u64
+    while i < n {
+        if i + group <= n {
+            let word = window(data, at)
+            let used = 0u64
+            for j in 0..group {
+                // `| 1` bounds the count when the word is empty; `used` is then too large anyway.
+                let quotient = (word | 1).leading_zeros()
+                let rest = (word << quotient) << 1
+                run[i + j] = unfold((quotient << k) | ((rest >> 1) >> (63 - k)))
+                word = rest << k
+                used += quotient + 1 + k
+            }
+            if used <= 57 {
+                at += used
+                i += group
+                continue
+            }
+        }
+        // A long code: take one the careful way.
+        let quotient = read_unary(data, mut at)?
+        if quotient >= (1u64 << 32) >> k { fail Corrupt {} }
+        run[i] = unfold((quotient << k) | read_unsigned(data, mut at, k))
+        i += 1
+    }
+    pos = at
+}
+
+@overflow(wrap)
+priv fn restore_fixed(order: u64, mut s: [i32]) {
+    let n = s.len()
+    match order {
+        0 => {},
+        1 => for i in 1..n { s[i] += s[i - 1] },
+        2 => for i in 2..n { s[i] += 2 * s[i - 1] - s[i - 2] },
+        3 => for i in 3..n { s[i] += 3 * (s[i - 1] - s[i - 2]) + s[i - 3] },
+        _ => for i in 4..n { s[i] += 4 * (s[i - 1] + s[i - 3]) - 6 * s[i - 2] - s[i - 4] },
+    }
+}
+
+/// Orders that occur in practice are each compiled separately; CD audio is limited to 12.
+priv fn restore_lpc(c: [i32; 32], order: u64, shift: i32, narrow: bool, mut s: [i32]) {
+    if narrow { restore_narrow_by_order(c, order, shift, mut s) } else { restore_wide_by_order(c, order, shift, mut s) }
+}
+
+priv fn restore_narrow_by_order(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+    match order {
+        1 => restore_narrow(c, 1, shift, mut s),
+        2 => restore_narrow(c, 2, shift, mut s),
+        3 => restore_narrow(c, 3, shift, mut s),
+        4 => restore_narrow(c, 4, shift, mut s),
+        5 => restore_narrow(c, 5, shift, mut s),
+        6 => restore_narrow(c, 6, shift, mut s),
+        7 => restore_narrow(c, 7, shift, mut s),
+        8 => restore_narrow(c, 8, shift, mut s),
+        9 => restore_narrow(c, 9, shift, mut s),
+        10 => restore_narrow(c, 10, shift, mut s),
+        11 => restore_narrow(c, 11, shift, mut s),
+        12 => restore_narrow(c, 12, shift, mut s),
+        13 => restore_narrow(c, 13, shift, mut s),
+        14 => restore_narrow(c, 14, shift, mut s),
+        15 => restore_narrow(c, 15, shift, mut s),
+        16 => restore_narrow(c, 16, shift, mut s),
+        _ => restore_narrow(c, order, shift, mut s),
+    }
+}
+
+priv fn restore_wide_by_order(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+    match order {
+        1 => restore_wide(c, 1, shift, mut s),
+        2 => restore_wide(c, 2, shift, mut s),
+        3 => restore_wide(c, 3, shift, mut s),
+        4 => restore_wide(c, 4, shift, mut s),
+        5 => restore_wide(c, 5, shift, mut s),
+        6 => restore_wide(c, 6, shift, mut s),
+        7 => restore_wide(c, 7, shift, mut s),
+        8 => restore_wide(c, 8, shift, mut s),
+        9 => restore_wide(c, 9, shift, mut s),
+        10 => restore_wide(c, 10, shift, mut s),
+        11 => restore_wide(c, 11, shift, mut s),
+        12 => restore_wide(c, 12, shift, mut s),
+        13 => restore_wide(c, 13, shift, mut s),
+        14 => restore_wide(c, 14, shift, mut s),
+        15 => restore_wide(c, 15, shift, mut s),
+        16 => restore_wide(c, 16, shift, mut s),
+        _ => restore_wide(c, order, shift, mut s),
+    }
+}
+
+/// `sums[j]` is what the samples before `last` contribute to the prediction `j` samples after it. The sums
+/// stay in registers: reading back samples that were just written would make vector loads wait for the
+/// writes. And `last` joins them one step late, so that only one multiplication has to finish before the
+/// next sample can start.
+@inline(always)
+@overflow(wrap)
+priv fn restore_narrow(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+    assert order >= 1 && order <= 32
+    let sums: [i32; 33] = [0; 33]
+    for x in s[0..order - 1] { predict_i32(c, order, x, mut sums) }
+    let last = s[order - 1]
+    for i in order..s.len() {
+        let x = s[i] + ((sums[1] + c[0] * last) >> shift)
+        s[i] = x
+        predict_i32(c, order, last, mut sums)
+        last = x
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn predict_i32(c: [i32; 32], order: u64, x: i32, mut sums: [i32; 33]) {
+    for j in 0..order { sums[j] = sums[j + 1] + c[j] * x }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn restore_wide(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+    assert order >= 1 && order <= 32
+    let sums: [i64; 33] = [0; 33]
+    for x in s[0..order - 1] { predict_i64(c, order, x, mut sums) }
+    let last = s[order - 1]
+    for i in order..s.len() {
+        let x = s[i] + ((sums[1] + c[0].to_i64() * last.to_i64()) >> shift.to_i64()).to_i32()
+        s[i] = x
+        predict_i64(c, order, last, mut sums)
+        last = x
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn predict_i64(c: [i32; 32], order: u64, x: i32, mut sums: [i64; 33]) {
+    for j in 0..order { sums[j] = sums[j + 1] + c[j].to_i64() * x.to_i64() }
+}

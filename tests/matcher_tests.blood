@@ -1,0 +1,47 @@
+namespace bloodprint
+
+priv fn noise(seed: u64, count: u64) -> Vec<u32> {
+    let x = seed
+    let items: Vec<u32> = []
+    for _ in 0..count {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        items.push((x >> 20).to_u32())
+    }
+    items
+}
+
+test "a fingerprint matches itself" {
+    let a = noise(1234567, 300)
+    let found = find_matches(a, a)
+    assert found.len() == 1
+    assert found[0].first == 0 && found[0].second == 0 && found[0].items == 300
+    assert found[0].score < 0.01
+}
+
+test "a shared stretch is found where it is" {
+    let shared = noise(99, 200)
+    let a = noise(5, 80)
+    a.append_copy(shared)
+    let b = noise(6, 30)
+    b.append_copy(shared)
+    b.append_copy(noise(7, 90))
+    let found = find_matches(a, b)
+    assert found.len() == 1
+    // The smoothing blurs the edges by a few items.
+    assert found[0].first >= 72 && found[0].first <= 88
+    assert found[0].first - found[0].second == 50
+    assert found[0].items >= 185 && found[0].items <= 215
+}
+
+test "unrelated and empty fingerprints do not match" {
+    assert find_matches(noise(1, 200), noise(2, 200)).len() == 0
+    assert find_matches([], []).len() == 0
+    assert find_matches(noise(1, 1), noise(1, 1)).len() == 0
+}
+
+test "item times follow the algorithm's hop" {
+    assert item_time(.Test2, 0) == 0.0
+    assert (item_time(.Test2, 100) - 12.380952).abs() < 0.001
+}

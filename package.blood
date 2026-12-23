@@ -1,0 +1,7 @@
+/// Audio fingerprints compatible with Chromaprint and AcoustID.
+Package {
+    name: "bloodprint"
+    version: "0.1.0"
+    entry: "bloodprint.main"
+    toolchain: "0.0.20"
+}
