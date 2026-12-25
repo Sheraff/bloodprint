@@ -121,10 +121,10 @@ priv const SPECTRAL_LOWEST: [f64; 11] = [-1.0, -1.0, 0.0, 0.0, -4.0, -4.0, 0.0, 
 const SPECTRAL_NODE: u32 = 0x8000_0000
 
 struct SpectralTables {
-    /// Two levels of ten and nine bits. A node is `SPECTRAL_NODE` plus the index of its child table. A leaf holds
-    /// the index into `values` in bits 0..12, the length from bit 12, that plus sign bits from bit 18, and
-    /// the number of escaped values from bit 24.
-    entries: [u32; 65536]
+    /// Two levels of ten and six bits (the longest spectral code is 16 bits). A node is `SPECTRAL_NODE`
+    /// plus the index of its child table. A leaf holds the index into `values` in bits 0..12, the length
+    /// from bit 12, that plus sign bits from bit 18, and the number of escaped values from bit 24.
+    entries: [u32; 18048]
     /// Per codebook, where its first level is.
     roots: [u32; 11]
     /// What each code stands for, raised to the power 4/3. Escaped values are zero.
@@ -132,7 +132,7 @@ struct SpectralTables {
 }
 
 priv fn spectral_tables() -> SpectralTables {
-    let entries: [u32; 65536] = [0; 65536]
+    let entries: [u32; 18048] = [0; 18048]
     let roots: [u32; 11] = [0; 11]
     let values: [[f32; 4]; 1241] = [[0.0; 4]; 1241]
     let next = 0u64
@@ -165,11 +165,11 @@ priv fn spectral_tables() -> SpectralTables {
                 let parent = root + (code >> (length - 10))
                 if entries[parent] == 0 {
                     entries[parent] = SPECTRAL_NODE | next.to_u32()
-                    next += 512
+                    next += 64
                 }
                 let low = code & ((1u64 << (length - 10)) - 1)
-                let at = (entries[parent] ^ SPECTRAL_NODE).to_u64() + (low << (19 - length))
-                for k in at..at + (1u64 << (19 - length)) { entries[k] = leaf }
+                let at = (entries[parent] ^ SPECTRAL_NODE).to_u64() + (low << (16 - length))
+                for k in at..at + (1u64 << (16 - length)) { entries[k] = leaf }
             }
         }
         from += SPECTRAL_SIZES[book]

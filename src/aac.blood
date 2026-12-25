@@ -269,39 +269,45 @@ pub fn AacDecoder.sample_rate(d: AacDecoder) -> u64 { d.rate / d.renderer.step }
 
 pub fn AacDecoder.duration_ms(d: AacDecoder) -> Option<u64> { .Some(d.duration_ms) }
 
-/// Copy the next packet to `packet`. `false` at the end.
-priv fn AacDecoder.load_packet(mut d: AacDecoder, data: [u8]) -> bool {
-    let range = Range { from: 0, to: 0 }
+/// Locate the next packet in `data`. `None` at the end.
+priv fn AacDecoder.next_packet(mut d: AacDecoder, data: [u8]) -> Option<Range> {
     if d.packets is .Mp4 {
         let .Some(next) = d.track.next(data) else {
             // The tables promise more than the file has.
             if d.track.packet < d.track.packets { d.damaged = true }
-            return false
+            return .None
         }
-        range = next
-    } else {
-        loop {
-            if d.at + 7 > data.len() { return false }
-            if adts_header(data, d.at) is .Some(h) {
-                if h.rate_index == d.rate_index && h.channels == d.channels {
-                    range = Range { from: d.at + h.header, to: std.num.min(d.at + h.size, data.len()) }
-                    if d.astray || d.at + h.size > data.len() { d.damaged = true }
-                    d.astray = false
-                    d.at += h.size
-                    break
-                }
-            }
-            let tag = tag_size(data, d.at)
-            if tag == 0 { d.astray = true }
-            d.at += std.num.max(tag, 1)
-        }
+        return .Some(next)
     }
+    loop {
+        if d.at + 7 > data.len() { return .None }
+        if adts_header(data, d.at) is .Some(h) {
+            if h.rate_index == d.rate_index && h.channels == d.channels {
+                let range = Range { from: d.at + h.header, to: std.num.min(d.at + h.size, data.len()) }
+                if d.astray || d.at + h.size > data.len() { d.damaged = true }
+                d.astray = false
+                d.at += h.size
+                return .Some(range)
+            }
+        }
+        let tag = tag_size(data, d.at)
+        if tag == 0 { d.astray = true }
+        d.at += std.num.max(tag, 1)
+    }
+}
+
+/// Decode the packet at `range` directly from `data` when enough trailing bytes exist, or through `d.packet`.
+priv fn AacDecoder.decode_range(mut d: AacDecoder, data: [u8], range: Range, for_audio: bool) -> PacketContent fails { Corrupt } {
     let size = std.num.min(range.to - range.from, 1 << 16)
+    if range.from + size + 1024 <= data.len() {
+        return d.decode_packet(data[range.from..range.from + size + 1024], size * 8, for_audio)?
+    }
     d.packet.clear()
     d.packet.push_bytes(data[range.from..range.from + size])
     // Reading checks for the end once per band, which can take 512 bytes.
     d.packet.append_copy(d.padding)
-    true
+    let buf: [u8] = d.packet
+    d.decode_packet(buf, size * 8, for_audio)?
 }
 
 /// Append more audio to `out`; `false` at the end.
@@ -314,9 +320,9 @@ pub fn AacDecoder.next(mut d: AacDecoder, data: [u8], mut out: Vec<f32>) -> bool
             d.missing -= 1
             if d.missing == 0 { return true }
         }
-        if d.load_packet(data) {
+        if d.next_packet(data) is .Some(range) {
             // A damaged packet is silent.
-            if (try d.decode_packet(true)) is .Err(_) { d.damaged = true }
+            if (try d.decode_range(data, range, true)) is .Err(_) { d.damaged = true }
             d.frame += 1
             d.renderer.advance(d.frame * 1024, mut out)
         } else {
@@ -340,7 +346,7 @@ pub fn AacDecoder.is_damaged(d: AacDecoder) -> bool { d.damaged }
 priv fn AacDecoder.inspect(mut d: AacDecoder, data: [u8]) -> Option<PacketContent> {
     let at = d.at
     let found: Option<PacketContent> = .None
-    if d.load_packet(data) { found = (try d.decode_packet(false)).ok() }
+    if d.next_packet(data) is .Some(range) { found = (try d.decode_range(data, range, false)).ok() }
     d.at = at
     d.astray = false
     d.damaged = false
@@ -367,39 +373,38 @@ priv struct PacketContent {
 priv const LIBFAAC: u64 = 0x6c_6962_6661_6163
 
 /// Decode the packet's channels and hand them to the renderer. Unless this is `for_audio`, only read the packet to its end.
-priv fn AacDecoder.decode_packet(mut d: AacDecoder, for_audio: bool) -> PacketContent fails { Corrupt } {
-    let end = (d.packet.len() - 1024) * 8
+priv fn AacDecoder.decode_packet(mut d: AacDecoder, pkt: [u8], end: u64, for_audio: bool) -> PacketContent fails { Corrupt } {
     let pos = 0u64
     let content = PacketContent {}
     loop {
         if pos + 3 > end { fail Corrupt {} }
-        let element = take_bits(d.packet, mut pos, 3)
+        let element = take_bits(pkt, mut pos, 3)
         if element == 7 { return content }
-        let id = take_bits(d.packet, mut pos, 4)
+        let id = take_bits(pkt, mut pos, 4)
         match element {
             0 | 1 => {
                 if (element == 1) != (d.channels == 2) { fail Corrupt {} }
-                if element == 0 { d.decode_single(mut pos, end, for_audio)? } else { d.decode_pair(mut pos, end, for_audio)? }
+                if element == 0 { d.decode_single(pkt, mut pos, end, for_audio)? } else { d.decode_pair(pkt, mut pos, end, for_audio)? }
                 // What may follow is of no use.
                 if for_audio { return content }
             },
             4 => {
                 // A data stream.
-                let align = take_bits(d.packet, mut pos, 1)
-                let count = take_bits(d.packet, mut pos, 8)
-                if count == 255 { count += take_bits(d.packet, mut pos, 8) }
+                let align = take_bits(pkt, mut pos, 1)
+                let count = take_bits(pkt, mut pos, 8)
+                if count == 255 { count += take_bits(pkt, mut pos, 8) }
                 if align == 1 { pos = (pos + 7) / 8 * 8 }
                 pos += count * 8
             },
             6 => {
                 // Filling, or an extension.
                 let count = id
-                if count == 15 { count = take_bits(d.packet, mut pos, 8) + 14 }
+                if count == 15 { count = take_bits(pkt, mut pos, 8) + 14 }
                 if count > 0 && pos + count * 8 <= end {
-                    let kind = peek(d.packet, pos) >> 60
+                    let kind = peek(pkt, pos) >> 60
                     if kind == 13 || kind == 14 { content.replicates = true }
                     // The letters come after four bits of type and thirteen of filling.
-                    if kind == 0 && count >= 10 && peek(d.packet, pos + 17) >> 8 == LIBFAAC { content.by_faac = true }
+                    if kind == 0 && count >= 10 && peek(pkt, pos + 17) >> 8 == LIBFAAC { content.by_faac = true }
                 }
                 pos += count * 8
             },
@@ -651,11 +656,15 @@ priv fn read_spectrum(
                     if !wanted && book != 11 {
                         skip_codes(main, mut pos, book - 1, width / SPECTRAL_DIMENSIONS[book - 1])
                     } else if book == 11 {
-                        read_escaped(main, mut pos, wanted, scale, mut lines, at, width)?
+                        if wanted {
+                            read_escaped(main, mut pos, scale, mut lines[at..at + width])?
+                        } else {
+                            skip_escaped(main, mut pos, width)?
+                        }
                     } else if SPECTRAL_DIMENSIONS[book - 1] == 4 {
-                        read_codes(main, mut pos, book - 1, 4, scale, mut lines, at, width)
+                        read_codes(main, mut pos, book - 1, 4, scale, mut lines[at..at + width])
                     } else {
-                        read_codes(main, mut pos, book - 1, 2, scale, mut lines, at, width)
+                        read_codes(main, mut pos, book - 1, 2, scale, mut lines[at..at + width])
                     }
                     if pos > end { fail Corrupt {} }
                 }
@@ -679,12 +688,12 @@ priv fn read_spectrum(
     }
 }
 
-/// The table entry for the code at the top of `word`.
+/// The table entry for the code at the top of `word`, using a pre-sliced 1024-entry root table.
 @inline(always)
 @overflow(wrap)
-priv fn spectral_entry(root: u64, word: u64) -> u32 {
-    let entry = SPECTRAL.entries[root + (word >> 54)]
-    if entry >= SPECTRAL_NODE { entry = SPECTRAL.entries[(entry ^ SPECTRAL_NODE).to_u64() + ((word >> 45) & 511)] }
+priv fn spectral_entry(root_tbl: [u32], word: u64) -> u32 {
+    let entry = root_tbl[word >> 54]
+    if entry >= SPECTRAL_NODE { entry = SPECTRAL.entries[(entry ^ SPECTRAL_NODE).to_u64() + ((word >> 48) & 63)] }
     entry
 }
 
@@ -692,32 +701,65 @@ priv fn spectral_entry(root: u64, word: u64) -> u32 {
 @inline(always)
 priv fn with_sign(x: f32, sign: u64) -> f32 { std.f32.from_bits(x.to_bits() ^ ((sign >> 32).to_u32() & 0x8000_0000)) }
 
-/// Read `width` lines coded `dimension` at a time with codebook `book + 1`, one of the first ten. Books with signs
-/// of their own have no sign bits, and so a zero in their place.
+/// Read `out.len()` lines coded `dimension` at a time with codebook `book + 1`, one of the first ten.
+/// Every codebook fits at least three codes (code + signs <= 19 bits) in a single 57-bit load.
 @inline(always)
 @overflow(wrap)
 priv fn read_codes(
-    main: [u8], mut pos: u64, book: u64, dimension: u64, scale: f32, mut lines: [f32], from: u64, width: u64,
+    main: [u8], mut pos: u64, book: u64, dimension: u64, scale: f32, mut out: [f32],
 ) {
     let root = SPECTRAL.roots[book].to_u64()
+    let root_tbl = SPECTRAL.entries[root..root + 1024]
     let signed = book < 2 || book == 4 || book == 5
+    let width = out.len()
     let at = pos
     let i = 0u64
-    // Codes and signs take at most twenty bits, so two always fit in a load.
+    while i + dimension * 3 <= width {
+        let word = peek(main, at)
+        let e0 = spectral_entry(root_tbl, word)
+        let l0 = ((e0 >> 18) & 63).to_u64()
+        store_values(e0, word, signed, dimension, scale, mut out, i)
+        word = word << l0
+        let e1 = spectral_entry(root_tbl, word)
+        let l1 = ((e1 >> 18) & 63).to_u64()
+        store_values(e1, word, signed, dimension, scale, mut out, i + dimension)
+        word = word << l1
+        let e2 = spectral_entry(root_tbl, word)
+        let l2 = ((e2 >> 18) & 63).to_u64()
+        store_values(e2, word, signed, dimension, scale, mut out, i + dimension * 2)
+        at += l0 + l1 + l2
+        i += dimension * 3
+    }
     while i < width {
         let word = peek(main, at)
-        let entry = spectral_entry(root, word)
-        let length = ((entry >> 18) & 63).to_u64()
-        store_values(entry, word, signed, dimension, scale, mut lines, from + i)
+        let entry = spectral_entry(root_tbl, word)
+        at += ((entry >> 18) & 63).to_u64()
+        store_values(entry, word, signed, dimension, scale, mut out, i)
         i += dimension
-        if i < width {
+    }
+    pos = at
+}
+
+/// Pass over `count` codes of codebook `book + 1`, `at_once` codes per 57-bit load.
+@inline(always)
+@overflow(wrap)
+priv fn skip_batch(main: [u8], mut pos: u64, root_tbl: [u32], count: u64, at_once: u64) {
+    let at = pos
+    let left = count
+    while left >= at_once {
+        let word = peek(main, at)
+        let used = 0u64
+        for _ in 0..at_once {
+            let length = ((spectral_entry(root_tbl, word) >> 18) & 63).to_u64()
             word = word << length
-            entry = spectral_entry(root, word)
-            length += ((entry >> 18) & 63).to_u64()
-            store_values(entry, word, signed, dimension, scale, mut lines, from + i)
-            i += dimension
+            used += length
         }
-        at += length
+        at += used
+        left -= at_once
+    }
+    while left > 0 {
+        at += ((spectral_entry(root_tbl, peek(main, at)) >> 18) & 63).to_u64()
+        left -= 1
     }
     pos = at
 }
@@ -726,27 +768,15 @@ priv fn read_codes(
 @overflow(wrap)
 priv fn skip_codes(main: [u8], mut pos: u64, book: u64, count: u64) {
     let root = SPECTRAL.roots[book].to_u64()
-    let at = pos
-    let left = count
-    // Except for one book, a code and its signs take at most nineteen bits.
-    if book != 2 {
-        while left >= 3 {
-            let word = peek(main, at)
-            let used = 0u64
-            for _ in 0..3 {
-                let length = ((spectral_entry(root, word) >> 18) & 63).to_u64()
-                word = word << length
-                used += length
-            }
-            at += used
-            left -= 3
-        }
+    let root_tbl = SPECTRAL.entries[root..root + 1024]
+    // Books 1, 2, 6 take at most 11 bits (5 fit in 57); 5, 7, 8, 10 at most 14 (4 fit); 3, 4, 9 at most 19 (3 fit).
+    if book == 0 || book == 1 || book == 5 {
+        skip_batch(main, mut pos, root_tbl, count, 5)
+    } else if book == 4 || book == 6 || book == 7 || book == 9 {
+        skip_batch(main, mut pos, root_tbl, count, 4)
+    } else {
+        skip_batch(main, mut pos, root_tbl, count, 3)
     }
-    while left > 0 {
-        at += ((spectral_entry(root, peek(main, at)) >> 18) & 63).to_u64()
-        left -= 1
-    }
-    pos = at
 }
 
 @inline(always)
@@ -767,27 +797,35 @@ priv fn store_values(entry: u32, word: u64, signed: bool, dimension: u64, scale:
 
 /// Codebook 11: pairs, where 16 stands for a longer number that follows the signs.
 @overflow(wrap)
-priv fn read_escaped(
-    main: [u8], mut pos: u64, wanted: bool, scale: f32, mut lines: [f32], from: u64, width: u64,
-) fails { Corrupt } {
+priv fn read_escaped(main: [u8], mut pos: u64, scale: f32, mut out: [f32]) fails { Corrupt } {
     let root = SPECTRAL.roots[10].to_u64()
+    let root_tbl = SPECTRAL.entries[root..root + 1024]
+    let width = out.len()
     let at = pos
     let i = 0u64
     while i < width {
         // A code, two signs and two escapes take at most 12 + 2 + 2 * 21 = 56 bits.
         let word = peek(main, at)
-        let entry = spectral_entry(root, word)
+        let entry = spectral_entry(root_tbl, word)
         let length = ((entry >> 18) & 63).to_u64()
         let escapes = (entry >> 24).to_u64()
         if escapes == 0 {
-            if wanted { store_values(entry, word, false, 2, scale, mut lines, from + i) }
-            // Without escapes, two take at most 28 bits.
+            store_values(entry, word, false, 2, scale, mut out, i)
+            // Without escapes, a pair takes at most 14 bits, so up to 4 fit in 57 bits.
             let next = word << length
-            let after = spectral_entry(root, next)
+            let after = spectral_entry(root_tbl, next)
             if (after >> 24) == 0 && i + 2 < width {
                 i += 2
-                if wanted { store_values(after, next, false, 2, scale, mut lines, from + i) }
-                length += ((after >> 18) & 63).to_u64()
+                store_values(after, next, false, 2, scale, mut out, i)
+                let l2 = ((after >> 18) & 63).to_u64()
+                length += l2
+                let third_word = next << l2
+                let third = spectral_entry(root_tbl, third_word)
+                if (third >> 24) == 0 && i + 2 < width {
+                    i += 2
+                    store_values(third, third_word, false, 2, scale, mut out, i)
+                    length += ((third >> 18) & 63).to_u64()
+                }
             }
         } else {
             let signs = word << ((entry >> 12) & 63).to_u64()
@@ -805,8 +843,50 @@ priv fn read_escaped(
                     rest = rest << (ones + 1 + bits)
                     length += ones + 1 + bits
                 }
-                if wanted { lines[from + i + j] = with_sign(value * scale, signs) }
+                out[i + j] = with_sign(value * scale, signs)
                 signs = signs << (if digits[j] != 0 { 1 } else { 0 })
+            }
+        }
+        at += length
+        i += 2
+    }
+    pos = at
+}
+
+/// Pass over `width` lines coded with codebook 11.
+@overflow(wrap)
+priv fn skip_escaped(main: [u8], mut pos: u64, width: u64) fails { Corrupt } {
+    let root = SPECTRAL.roots[10].to_u64()
+    let root_tbl = SPECTRAL.entries[root..root + 1024]
+    let at = pos
+    let i = 0u64
+    while i < width {
+        let word = peek(main, at)
+        let entry = spectral_entry(root_tbl, word)
+        let length = ((entry >> 18) & 63).to_u64()
+        let escapes = (entry >> 24).to_u64()
+        if escapes == 0 {
+            let next = word << length
+            let after = spectral_entry(root_tbl, next)
+            if (after >> 24) == 0 && i + 2 < width {
+                i += 2
+                let l2 = ((after >> 18) & 63).to_u64()
+                length += l2
+                let third_word = next << l2
+                let third = spectral_entry(root_tbl, third_word)
+                if (third >> 24) == 0 && i + 2 < width {
+                    i += 2
+                    length += ((third >> 18) & 63).to_u64()
+                }
+            }
+        } else {
+            let rest = word << length
+            for _ in 0..escapes {
+                let ones = (~rest).leading_zeros()
+                if ones > 8 { fail Corrupt {} }
+                let skip = ones + 1 + ones + 4
+                rest = rest << skip
+                length += skip
             }
         }
         at += length
@@ -818,11 +898,11 @@ priv fn read_escaped(
 /// Where the values of codebook 11 start.
 priv const ESCAPED_FROM: u64 = 6 * 81 + 2 * 64 + 2 * 169
 
-priv fn AacDecoder.decode_single(mut d: AacDecoder, mut pos: u64, end: u64, for_audio: bool) fails { Corrupt } {
-    read_channel(d.packet, mut pos, end, d.rate_index, false, mut d.first)?
+priv fn AacDecoder.decode_single(mut d: AacDecoder, pkt: [u8], mut pos: u64, end: u64, for_audio: bool) fails { Corrupt } {
+    read_channel(pkt, mut pos, end, d.rate_index, false, mut d.first)?
     let useful = d.useful_lines(d.first)
     let needed = d.first.lines_needed(useful)
-    read_spectrum(d.packet, mut pos, end, d.rate_index, d.first, needed, for_audio, mut d.noise, mut d.first_lines)?
+    read_spectrum(pkt, mut pos, end, d.rate_index, d.first, needed, for_audio, mut d.noise, mut d.first_lines)?
     if !for_audio { return }
     d.first.shape(needed, mut d.first_lines)
     render(mut d.renderer, d.first, d.first_lines, d.frame)
@@ -833,31 +913,31 @@ priv fn AacDecoder.useful_lines(d: AacDecoder, c: AacChannel) -> u64 {
     if c.sequence == SHORT { d.renderer.short_bins } else { d.renderer.long_bins }
 }
 
-priv fn AacDecoder.decode_pair(mut d: AacDecoder, mut pos: u64, end: u64, for_audio: bool) fails { Corrupt } {
-    let shared = take_bits(d.packet, mut pos, 1) == 1
+priv fn AacDecoder.decode_pair(mut d: AacDecoder, pkt: [u8], mut pos: u64, end: u64, for_audio: bool) fails { Corrupt } {
+    let shared = take_bits(pkt, mut pos, 1) == 1
     let mask: [bool; 128] = [false; 128]
     let mask_kind = 0u64
     if shared {
-        read_window_info(d.packet, mut pos, d.rate_index, mut d.first)?
+        read_window_info(pkt, mut pos, d.rate_index, mut d.first)?
         d.second.kaiser_before = d.second.kaiser
         d.second.kaiser = d.first.kaiser
         d.second.sequence = d.first.sequence
         d.second.bands = d.first.bands
         d.second.groups = d.first.groups
         d.second.group_sizes = d.first.group_sizes
-        mask_kind = take_bits(d.packet, mut pos, 2)
+        mask_kind = take_bits(pkt, mut pos, 2)
         if mask_kind == 3 { fail Corrupt {} }
         for i in 0..d.first.groups * d.first.bands {
-            mask[i] = mask_kind == 2 || (mask_kind == 1 && take_bits(d.packet, mut pos, 1) == 1)
+            mask[i] = mask_kind == 2 || (mask_kind == 1 && take_bits(pkt, mut pos, 1) == 1)
         }
     }
-    read_channel(d.packet, mut pos, end, d.rate_index, shared, mut d.first)?
+    read_channel(pkt, mut pos, end, d.rate_index, shared, mut d.first)?
     let first_useful = d.useful_lines(d.first)
     let first_needed = d.first.lines_needed(first_useful)
     let spectrum_at = pos
     let noise_before = d.noise
-    read_spectrum(d.packet, mut pos, end, d.rate_index, d.first, first_needed, false, mut d.noise, mut d.first_lines)?
-    read_channel(d.packet, mut pos, end, d.rate_index, shared, mut d.second)?
+    read_spectrum(pkt, mut pos, end, d.rate_index, d.first, first_needed, false, mut d.noise, mut d.first_lines)?
+    read_channel(pkt, mut pos, end, d.rate_index, shared, mut d.second)?
     let useful = d.useful_lines(d.second)
     let needed = d.second.lines_needed(useful)
     if shared && needed != first_needed {
@@ -865,13 +945,13 @@ priv fn AacDecoder.decode_pair(mut d: AacDecoder, mut pos: u64, end: u64, for_au
         if needed > first_needed {
             let again = spectrum_at
             let noise = noise_before
-            read_spectrum(d.packet, mut again, end, d.rate_index, d.first, needed, false, mut noise, mut d.first_lines)?
+            read_spectrum(pkt, mut again, end, d.rate_index, d.first, needed, false, mut noise, mut d.first_lines)?
         } else {
             needed = first_needed
         }
         first_needed = needed
     }
-    read_spectrum(d.packet, mut pos, end, d.rate_index, d.second, needed, for_audio, mut d.noise, mut d.second_lines)?
+    read_spectrum(pkt, mut pos, end, d.rate_index, d.second, needed, for_audio, mut d.noise, mut d.second_lines)?
     if !for_audio { return }
 
     let shaped = d.first.is_shaped(first_useful) || d.second.is_shaped(useful)
