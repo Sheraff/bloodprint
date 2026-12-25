@@ -221,34 +221,118 @@ priv fn BlockRenderer.emit(mut r: BlockRenderer, mut out: Vec<f32>) {
     r.origin += count
 }
 
-@overflow(wrap)
+/// Gather bin `k` of all eight waiting blocks and apply the input twiddle.
+@inline(always)
+priv fn load_twiddled(spectra: [f32], before: [f32], bins: u64, k: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let x = std.simd.f32x8.from_array([
+        spectra[k], spectra[bins + k], spectra[2 * bins + k], spectra[3 * bins + k],
+        spectra[4 * bins + k], spectra[5 * bins + k], spectra[6 * bins + k], spectra[7 * bins + k],
+    ])
+    // The DFT at hand is the forward one; conjugating its input and output inverts it.
+    (x * std.simd.f32x8.splat(before[2 * k]), x * std.simd.f32x8.splat(-before[2 * k + 1]))
+}
+
+/// First radix-4 pass when only the first `bins` (at most `points / 2`) inputs are nonzero, so
+/// the upper half (`c`, `d`) is identically zero and never needs to be zero-filled.
+priv fn first_pass_half(spectra: [f32], before: [f32], bins: u64, points: u64, mut z: [simd<f32, 8>]) {
+    let q = points / 4
+    let step = MAX_COMPLEX / points * 6
+    let q2 = q * 2
+    let q4 = q * 4
+    let q6 = q * 6
+    assert q > 0 && bins <= points / 2 && z.len() == q * 8 && (q - 1) * step + 6 <= 3072
+    assert spectra.len() >= bins * 8 && before.len() >= bins * 2
+    let both = if bins > q { bins - q } else { 0 }
+    let first_only = std.num.min(bins, q)
+    for k in 0..both {
+        let (ar, ai) = load_twiddled(spectra, before, bins, k)
+        let (br, bi) = load_twiddled(spectra, before, bins, q + k)
+        let at = k * step
+        let w1r = std.simd.f32x8.splat(TWIDDLES[at])
+        let w1i = std.simd.f32x8.splat(TWIDDLES[at + 1])
+        let w2r = std.simd.f32x8.splat(TWIDDLES[at + 2])
+        let w2i = std.simd.f32x8.splat(TWIDDLES[at + 3])
+        let w3r = std.simd.f32x8.splat(TWIDDLES[at + 4])
+        let w3i = std.simd.f32x8.splat(TWIDDLES[at + 5])
+        let y1r = ar + bi; let y1i = ai - br
+        let y2r = ar - br; let y2i = ai - bi
+        let y3r = ar - bi; let y3i = ai + br
+        let i0 = k * 2
+        z[i0] = ar + br
+        z[i0 + 1] = ai + bi
+        z[i0 + q2] = std.simd.f32x8.fma(y1r, w1r, -(y1i * w1i))
+        z[i0 + q2 + 1] = std.simd.f32x8.fma(y1r, w1i, y1i * w1r)
+        z[i0 + q4] = std.simd.f32x8.fma(y2r, w2r, -(y2i * w2i))
+        z[i0 + q4 + 1] = std.simd.f32x8.fma(y2r, w2i, y2i * w2r)
+        z[i0 + q6] = std.simd.f32x8.fma(y3r, w3r, -(y3i * w3i))
+        z[i0 + q6 + 1] = std.simd.f32x8.fma(y3r, w3i, y3i * w3r)
+    }
+    for k in both..first_only {
+        let (ar, ai) = load_twiddled(spectra, before, bins, k)
+        let at = k * step
+        let w1r = std.simd.f32x8.splat(TWIDDLES[at])
+        let w1i = std.simd.f32x8.splat(TWIDDLES[at + 1])
+        let w2r = std.simd.f32x8.splat(TWIDDLES[at + 2])
+        let w2i = std.simd.f32x8.splat(TWIDDLES[at + 3])
+        let w3r = std.simd.f32x8.splat(TWIDDLES[at + 4])
+        let w3i = std.simd.f32x8.splat(TWIDDLES[at + 5])
+        let i0 = k * 2
+        z[i0] = ar
+        z[i0 + 1] = ai
+        z[i0 + q2] = std.simd.f32x8.fma(ar, w1r, -(ai * w1i))
+        z[i0 + q2 + 1] = std.simd.f32x8.fma(ar, w1i, ai * w1r)
+        z[i0 + q4] = std.simd.f32x8.fma(ar, w2r, -(ai * w2i))
+        z[i0 + q4 + 1] = std.simd.f32x8.fma(ar, w2i, ai * w2r)
+        z[i0 + q6] = std.simd.f32x8.fma(ar, w3r, -(ai * w3i))
+        z[i0 + q6 + 1] = std.simd.f32x8.fma(ar, w3i, ai * w3r)
+    }
+    let zero = std.simd.f32x8.splat(0.0)
+    for k in first_only..q {
+        let i0 = k * 2
+        z[i0] = zero; z[i0 + 1] = zero
+        z[i0 + q2] = zero; z[i0 + q2 + 1] = zero
+        z[i0 + q4] = zero; z[i0 + q4 + 1] = zero
+        z[i0 + q6] = zero; z[i0 + q6 + 1] = zero
+    }
+}
+
+/// Add `src * win` into `dst`, all of equal length.
+@inline
+priv fn overlap_add(mut dst: [f32], src: [f32], win: [f32]) {
+    let n = dst.len()
+    let src = src[0..n]
+    let win = win[0..n]
+    for i in 0..n { dst[i] += src[i] * win[i] }
+}
+
 priv fn BlockRenderer.render_waiting(mut r: BlockRenderer) {
     let bins = r.long_bins
     let points = r.slots.len()
-    let zero = std.simd.f32x8.splat(0.0)
     let z = r.points.slice_mut(0, 2 * points)
-    let spectra: [f32] = r.spectra
-    let before: [f32] = r.before
-    for k in 0..bins {
-        let x = std.simd.f32x8.from_array([
-            spectra[k], spectra[bins + k], spectra[2 * bins + k], spectra[3 * bins + k],
-            spectra[4 * bins + k], spectra[5 * bins + k], spectra[6 * bins + k], spectra[7 * bins + k],
-        ])
-        // The DFT at hand is the forward one; conjugating its input and output inverts it.
-        z[2 * k] = x * std.simd.f32x8.splat(before[2 * k])
-        z[2 * k + 1] = x * std.simd.f32x8.splat(-before[2 * k + 1])
-    }
-    for i in 2 * bins..2 * points { z[i] = zero }
-    transform(mut z, points)
+    first_pass_half(r.spectra, r.before, bins, points, mut z)
+    transform_quarters(mut z, points)
     let after: [f32] = r.after
     let slots: [u32] = r.slots
+    let mask = points - 1
+    assert after.len() >= points * 2
+    // Store lane-major (`audio[lane * points + m]`) in blocks of 8 so overlap-add below is contiguous.
     let audio = r.audio.slice_mut(0, points * 8)
-    for m in 0..points {
-        let slot = slots[m].to_u64() * 2
-        let y = std.simd.f32x8.fma(
-            z[slot], std.simd.f32x8.splat(after[2 * m]), z[slot + 1] * std.simd.f32x8.splat(after[2 * m + 1]),
-        )
-        y.store_slice(mut audio, m * 8)
+    let block = 0u64
+    while block + 8 <= points {
+        let rows: [[f32; 8]; 8] = [[0.0; 8]; 8]
+        for j in 0..8 {
+            let m = block + j
+            let slot = (slots[m].to_u64() & mask) * 2
+            let y = std.simd.f32x8.fma(
+                z[slot], std.simd.f32x8.splat(after[2 * m]), z[slot + 1] * std.simd.f32x8.splat(after[2 * m + 1]),
+            )
+            rows[j] = y.to_array()
+        }
+        for lane in 0..8 {
+            let base = lane * points + block
+            for j in 0..8 { audio[base + j] = rows[j][lane] }
+        }
+        block += 8
     }
     for lane in 0..r.waiting {
         let job = r.jobs[lane]
@@ -256,12 +340,17 @@ priv fn BlockRenderer.render_waiting(mut r: BlockRenderer) {
         let half = points / 2
         let rise: [f32] = r.slopes[job.rise].long_rise
         let fall: [f32] = r.slopes[job.fall].long_fall
-        let audio: [f32] = r.audio
+        let lane_audio: [f32] = r.audio[lane * points..(lane + 1) * points]
         // The lead is under a zero window, and is at most the first half.
         let first = std.num.min(lead, half)
         let into = r.timeline.slice_mut(at, at + points - lead)
-        for m in first..half { into[m - lead] += audio[m * 8 + lane] * rise[m] }
-        for m in std.num.max(lead, half)..points { into[m - lead] += audio[m * 8 + lane] * fall[m - half] }
+        if first < half {
+            overlap_add(mut into[first - lead..half - lead], lane_audio[first..half], rise[first..half])
+        }
+        let second = std.num.max(lead, half)
+        if second < points {
+            overlap_add(mut into[second - lead..points - lead], lane_audio[second..points], fall[second - half..points - half])
+        }
     }
     r.waiting = 0
 }

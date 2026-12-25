@@ -35,7 +35,7 @@ priv fn twiddles() -> [f32; 3072] {
     table
 }
 
-priv const TWIDDLES: [f32; 3072] = twiddles()
+const TWIDDLES: [f32; 3072] = twiddles()
 
 /// Where the digit-reversed transform of `len` points leaves frequency `k`.
 priv fn output_slot(k: u64, len: u64) -> u64 {
@@ -45,15 +45,19 @@ priv fn output_slot(k: u64, len: u64) -> u64 {
     }
 }
 
-/// One spectrum bin that contributes to the chroma: where its two halves land, how to combine them,
-/// and which note it belongs to.
+/// One spectrum bin that contributes to the chroma: where its two halves land and how to combine them.
 @derive(Copy)
 priv struct Bin {
     slot: u32
     mirror: u32
     wr: f32
     wi: f32
-    note: u64
+}
+
+priv struct ChromaTable {
+    bins: [Bin; 1300]
+    /// `bins[offsets[note]..offsets[note + 1]]` holds the bins for `note`, in frequency order.
+    offsets: [u64; 13]
 }
 
 priv const MIN_FREQ: f64 = 28.0
@@ -69,42 +73,53 @@ priv fn first_bin(size: u64) -> u64 { (size.to_f64() * MIN_FREQ / 11025.0 + 0.5)
 
 priv fn last_bin(size: u64) -> u64 { (size.to_f64() * MAX_FREQ / 11025.0 + 0.5).to_u64() }
 
-/// The bins of a `size`-sample frame that carry chroma; `chroma_bins(size)[..last - first]` are used.
-priv fn chroma_bins(size: u64) -> [Bin; 1300] {
-    let bins: [Bin; 1300] = [Bin { slot: 0, mirror: 0, wr: 0.0, wi: 0.0, note: 0 }; 1300]
+/// The bins of a `size`-sample frame that carry chroma, grouped by note (preserving bin order within each note).
+priv fn chroma_bins(size: u64) -> ChromaTable {
+    let bins: [Bin; 1300] = [Bin { slot: 0, mirror: 0, wr: 0.0, wi: 0.0 }; 1300]
+    let offsets: [u64; 13] = [0; 13]
     let half = size / 2
     let first = first_bin(size)
-    for k in first..last_bin(size) {
-        let angle = -2.0 * std.f64.PI * k.to_f64() / size.to_f64()
-        bins[k - first] = Bin {
-            slot: output_slot(k, half).to_u32()
-            mirror: output_slot(half - k, half).to_u32()
-            wr: std.f64.cos(angle).to_f32()
-            wi: std.f64.sin(angle).to_f32()
-            note: note_of(k.to_f64() * 11025.0 / size.to_f64())
+    let last = last_bin(size)
+    let at = 0u64
+    for note in 0..12 {
+        offsets[note] = at
+        for k in first..last {
+            if note_of(k.to_f64() * 11025.0 / size.to_f64()) != note { continue }
+            let angle = -2.0 * std.f64.PI * k.to_f64() / size.to_f64()
+            bins[at] = Bin {
+                slot: output_slot(k, half).to_u32()
+                mirror: output_slot(half - k, half).to_u32()
+                wr: std.f64.cos(angle).to_f32()
+                wi: std.f64.sin(angle).to_f32()
+            }
+            at += 1
         }
     }
-    bins
+    offsets[12] = at
+    ChromaTable { bins, offsets }
 }
 
-priv const BINS_4096: [Bin; 1300] = chroma_bins(4096)
-priv const BINS_2048: [Bin; 1300] = chroma_bins(2048)
+priv const BINS_4096: ChromaTable = chroma_bins(4096)
+priv const BINS_2048: ChromaTable = chroma_bins(2048)
 
-/// One radix-4 pass over the `len` complex points at `base`, in place.
+/// One radix-4 pass over `s` (`len * 2` vectors, `len >= 16`), in place.
 @inline(always)
-@overflow(wrap)
-priv fn radix4(mut z: [simd<f32, 8>], base: u64, len: u64) {
+priv fn radix4_slice(mut s: [simd<f32, 8>], len: u64) {
     let q = len / 4
     let step = MAX_COMPLEX / len * 6
+    assert q > 0 && s.len() == q * 8 && (q - 1) * step + 6 <= 3072
+    let q2 = q * 2
+    let q4 = q * 4
+    let q6 = q * 6
     for k in 0..q {
-        let i0 = (base + k) * 2
-        let i1 = i0 + q * 2
-        let i2 = i1 + q * 2
-        let i3 = i2 + q * 2
-        let ar = z[i0]; let ai = z[i0 + 1]
-        let br = z[i1]; let bi = z[i1 + 1]
-        let cr = z[i2]; let ci = z[i2 + 1]
-        let dr = z[i3]; let di = z[i3 + 1]
+        let i0 = k * 2
+        let i1 = i0 + q2
+        let i2 = i0 + q4
+        let i3 = i0 + q6
+        let ar = s[i0]; let ai = s[i0 + 1]
+        let br = s[i1]; let bi = s[i1 + 1]
+        let cr = s[i2]; let ci = s[i2 + 1]
+        let dr = s[i3]; let di = s[i3 + 1]
         let t0r = ar + cr; let t0i = ai + ci
         let t1r = ar - cr; let t1i = ai - ci
         let t2r = br + dr; let t2i = bi + di
@@ -119,82 +134,133 @@ priv fn radix4(mut z: [simd<f32, 8>], base: u64, len: u64) {
         let y1r = t1r + t3r; let y1i = t1i + t3i
         let y2r = t0r - t2r; let y2i = t0i - t2i
         let y3r = t1r - t3r; let y3i = t1i - t3i
-        z[i0] = t0r + t2r
-        z[i0 + 1] = t0i + t2i
-        z[i1] = std.simd.f32x8.fma(y1r, w1r, -(y1i * w1i))
-        z[i1 + 1] = std.simd.f32x8.fma(y1r, w1i, y1i * w1r)
-        z[i2] = std.simd.f32x8.fma(y2r, w2r, -(y2i * w2i))
-        z[i2 + 1] = std.simd.f32x8.fma(y2r, w2i, y2i * w2r)
-        z[i3] = std.simd.f32x8.fma(y3r, w3r, -(y3i * w3i))
-        z[i3 + 1] = std.simd.f32x8.fma(y3r, w3i, y3i * w3r)
+        s[i0] = t0r + t2r
+        s[i0 + 1] = t0i + t2i
+        s[i1] = std.simd.f32x8.fma(y1r, w1r, -(y1i * w1i))
+        s[i1 + 1] = std.simd.f32x8.fma(y1r, w1i, y1i * w1r)
+        s[i2] = std.simd.f32x8.fma(y2r, w2r, -(y2i * w2i))
+        s[i2 + 1] = std.simd.f32x8.fma(y2r, w2i, y2i * w2r)
+        s[i3] = std.simd.f32x8.fma(y3r, w3r, -(y3i * w3i))
+        s[i3 + 1] = std.simd.f32x8.fma(y3r, w3i, y3i * w3r)
+    }
+}
+
+/// Length-4 pass: all twiddles are 1.
+@inline(always)
+priv fn radix4_last(mut seg: [simd<f32, 8>], count: u64) {
+    assert seg.len() == count * 8
+    for i in 0..count {
+        let at = i * 8
+        let ar = seg[at]; let ai = seg[at + 1]
+        let br = seg[at + 2]; let bi = seg[at + 3]
+        let cr = seg[at + 4]; let ci = seg[at + 5]
+        let dr = seg[at + 6]; let di = seg[at + 7]
+        let t0r = ar + cr; let t0i = ai + ci
+        let t1r = ar - cr; let t1i = ai - ci
+        let t2r = br + dr; let t2i = bi + di
+        let t3r = bi - di; let t3i = dr - br
+        seg[at] = t0r + t2r
+        seg[at + 1] = t0i + t2i
+        seg[at + 2] = t1r + t3r
+        seg[at + 3] = t1i + t3i
+        seg[at + 4] = t0r - t2r
+        seg[at + 5] = t0i - t2i
+        seg[at + 6] = t1r - t3r
+        seg[at + 7] = t1i - t3i
+    }
+}
+
+/// Length-2 pass.
+@inline(always)
+priv fn radix2_last(mut seg: [simd<f32, 8>], count: u64) {
+    assert seg.len() == count * 4
+    for i in 0..count {
+        let at = i * 4
+        let ar = seg[at]; let ai = seg[at + 1]
+        let br = seg[at + 2]; let bi = seg[at + 3]
+        seg[at] = ar + br
+        seg[at + 1] = ai + bi
+        seg[at + 2] = ar - br
+        seg[at + 3] = ai - bi
+    }
+}
+
+/// Finish the four quarters of a `len`-point transform after the first radix-4 pass.
+priv fn transform_quarters(mut z: [simd<f32, 8>], len: u64) {
+    let quarter = len / 4
+    assert z.len() >= len * 2
+    for part in 0..4 {
+        let origin = part * quarter
+        let size = quarter
+        while size >= 8 {
+            let base = origin
+            while base < origin + quarter {
+                radix4_slice(mut z[base * 2..(base + size) * 2], size)
+                base += size
+            }
+            size = size / 4
+        }
+        if size == 4 {
+            radix4_last(mut z[origin * 2..(origin + quarter) * 2], quarter / 4)
+            size = size / 4
+        }
+        if size == 2 {
+            radix2_last(mut z[origin * 2..(origin + quarter) * 2], quarter / 2)
+        }
     }
 }
 
 /// Transform `len` complex points (2048 or 1024). After the first pass each quarter fits in L1, so
 /// quarters are finished one by one.
-@overflow(wrap)
 priv fn transform(mut z: [simd<f32, 8>], len: u64) {
-    radix4(mut z, 0, len)
-    let quarter = len / 4
-    for part in 0..4 {
-        let origin = part * quarter
-        let size = quarter
-        while size >= 4 {
-            let base = origin
-            while base < origin + quarter {
-                radix4(mut z, base, size)
-                base += size
-            }
-            size = size / 4
-        }
-        if size == 2 {
-            for i in 0..quarter / 2 {
-                let at = (origin + i * 2) * 2
-                let ar = z[at]; let ai = z[at + 1]
-                let br = z[at + 2]; let bi = z[at + 3]
-                z[at] = ar + br
-                z[at + 1] = ai + bi
-                z[at + 2] = ar - br
-                z[at + 3] = ai - bi
-            }
-        }
-    }
+    radix4_slice(mut z[0..len * 2], len)
+    transform_quarters(mut z, len)
 }
 
 /// Chroma energies of eight frames of `size` samples starting at `starts` in `samples`. Row `r` of the
 /// result is note `r`, column `l` is frame `l`. `z` is scratch space for `size` vectors.
-@overflow(wrap)
 priv fn chroma_rows(
     samples: [i16], starts: [u64; 8], size: u64, mut z: [simd<f32, 8>],
 ) -> [simd<f32, 8>; 12] {
-    let last = samples.len() - size
-    for start in starts { assert start <= last }
-    let window: [f32] = if size == 4096 { HAMMING_4096 } else { HAMMING_2048 }
+    let s0 = samples[starts[0]..starts[0] + size]
+    let s1 = samples[starts[1]..starts[1] + size]
+    let s2 = samples[starts[2]..starts[2] + size]
+    let s3 = samples[starts[3]..starts[3] + size]
+    let s4 = samples[starts[4]..starts[4] + size]
+    let s5 = samples[starts[5]..starts[5] + size]
+    let s6 = samples[starts[6]..starts[6] + size]
+    let s7 = samples[starts[7]..starts[7] + size]
+    let window: [f32] = if size == 4096 { HAMMING_4096[0..size] } else { HAMMING_2048[0..size] }
+    assert z.len() >= size
     for i in 0..size {
         let x: [i32; 8] = [
-            samples[starts[0] + i].to_i32(), samples[starts[1] + i].to_i32(),
-            samples[starts[2] + i].to_i32(), samples[starts[3] + i].to_i32(),
-            samples[starts[4] + i].to_i32(), samples[starts[5] + i].to_i32(),
-            samples[starts[6] + i].to_i32(), samples[starts[7] + i].to_i32(),
+            s0[i].to_i32(), s1[i].to_i32(), s2[i].to_i32(), s3[i].to_i32(),
+            s4[i].to_i32(), s5[i].to_i32(), s6[i].to_i32(), s7[i].to_i32(),
         ]
         z[i] = std.simd.i32x8.from_array(x).to_f32() * std.simd.f32x8.splat(window[i])
     }
     transform(mut z, size / 2)
     let rows: [simd<f32, 8>; 12] = [std.simd.f32x8.splat(0.0); 12]
-    let half = std.simd.f32x8.splat(0.5)
-    let bins: [Bin] = if size == 4096 { BINS_4096 } else { BINS_2048 }
-    for bin in bins[0..last_bin(size) - first_bin(size)] {
-        let at = bin.slot.to_u64() * 2
-        let mirror = bin.mirror.to_u64() * 2
-        let ar = z[at]; let ai = z[at + 1]
-        let br = z[mirror]; let bi = z[mirror + 1]
-        let er = ar + br; let ei = ai - bi
-        let or = ai + bi; let oi = br - ar
-        let wr = std.simd.f32x8.splat(bin.wr)
-        let wi = std.simd.f32x8.splat(bin.wi)
-        let re = std.simd.f32x8.fma(or, wr, er - oi * wi) * half
-        let im = std.simd.f32x8.fma(or, wi, ei + oi * wr) * half
-        rows[bin.note] = std.simd.f32x8.fma(re, re, std.simd.f32x8.fma(im, im, rows[bin.note]))
+    let quarter = std.simd.f32x8.splat(0.25)
+    let mask = size / 2 - 1
+    let bins: [Bin] = if size == 4096 { BINS_4096.bins } else { BINS_2048.bins }
+    let offsets: [u64] = if size == 4096 { BINS_4096.offsets } else { BINS_2048.offsets }
+    for note in 0..12 {
+        let acc = std.simd.f32x8.splat(0.0)
+        for bin in bins[offsets[note]..offsets[note + 1]] {
+            let at = (bin.slot.to_u64() & mask) * 2
+            let mirror = (bin.mirror.to_u64() & mask) * 2
+            let ar = z[at]; let ai = z[at + 1]
+            let br = z[mirror]; let bi = z[mirror + 1]
+            let er = ar + br; let ei = ai - bi
+            let or = ai + bi; let oi = br - ar
+            let wr = std.simd.f32x8.splat(bin.wr)
+            let wi = std.simd.f32x8.splat(bin.wi)
+            let re = std.simd.f32x8.fma(or, wr, std.simd.f32x8.fma(-oi, wi, er))
+            let im = std.simd.f32x8.fma(or, wi, std.simd.f32x8.fma(oi, wr, ei))
+            acc = std.simd.f32x8.fma(re, re, std.simd.f32x8.fma(im, im, acc))
+        }
+        rows[note] = acc * quarter
     }
     rows
 }
