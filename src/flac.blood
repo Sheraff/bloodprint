@@ -69,14 +69,25 @@ pub fn FlacDecoder.duration_ms(d: FlacDecoder) -> Option<u64> {
 /// Whether any audio so far was missing or could not be decoded.
 pub fn FlacDecoder.is_damaged(d: FlacDecoder) -> bool { d.damaged }
 
+priv fn crc8_table() -> [u8; 256] {
+    let table: [u8; 256] = [0; 256]
+    for i in 0..256 {
+        let crc = i.to_u8()
+        for _ in 0..8 { crc = ((crc & 127) << 1) ^ (if crc >= 128 { 7 } else { 0 }) }
+        table[i] = crc
+    }
+    table
+}
+
+priv const CRC8: [u8; 256] = crc8_table()
+
 /// Append the next frame's audio to `out`; `false` at the end.
 pub fn FlacDecoder.next(mut d: FlacDecoder, data: [u8], mut out: Vec<f32>) -> bool {
     loop {
-        let .Some(at) = d.find_frame(data, d.at) else {
+        let .Some((at, f)) = d.find_frame(data, d.at) else {
             if d.found < d.total { d.damaged = true }
             return false
         }
-        let .Some(f) = d.parse_header(data, at) else { return false }
         if d.expected is .Some(want) { if f.number != want { d.damaged = true } }
         d.expected = .Some(if f.variable { f.number + f.block } else { f.number + 1 })
         let decoded = try d.decode_frame(data, f)
@@ -93,7 +104,7 @@ pub fn FlacDecoder.next(mut d: FlacDecoder, data: [u8], mut out: Vec<f32>) -> bo
 }
 
 /// The first position from `from` with a valid header, and the expected number if there is one.
-priv fn FlacDecoder.find_frame(d: FlacDecoder, data: [u8], from: u64) -> Option<u64> {
+priv fn FlacDecoder.find_frame(d: FlacDecoder, data: [u8], from: u64) -> Option<(u64, FlacFrame)> {
     let at = from
     let end = data.len()
     while at + 1 < end {
@@ -102,9 +113,9 @@ priv fn FlacDecoder.find_frame(d: FlacDecoder, data: [u8], from: u64) -> Option<
         if (data[at + 1] & 0xfe) == 0xf8 {
             if d.parse_header(data, at) is .Some(f) {
                 if d.expected is .Some(want) {
-                    if f.number == want { return .Some(at) }
+                    if f.number == want { return .Some((at, f)) }
                 } else {
-                    return .Some(at)
+                    return .Some((at, f))
                 }
             }
         }
@@ -115,7 +126,9 @@ priv fn FlacDecoder.find_frame(d: FlacDecoder, data: [u8], from: u64) -> Option<
         let at = from
         while at + 1 < end {
             at = std.bytes.find_byte(data, at, end, 0xff)
-            if at + 1 < end && d.parse_header(data, at) is .Some(_) { return .Some(at) }
+            if at + 1 < end {
+                if d.parse_header(data, at) is .Some(f) { return .Some((at, f)) }
+            }
             at += 1
         }
     }
@@ -164,10 +177,7 @@ priv fn FlacDecoder.parse_header(d: FlacDecoder, data: [u8], at: u64) -> Option<
     if rate_code == 12 { p += 1 }
     if rate_code == 13 || rate_code == 14 { p += 2 }
     let crc = 0u8
-    for i in at..p {
-        crc = crc ^ data[i]
-        for _ in 0..8 { crc = ((crc & 127) << 1) ^ (if crc >= 128 { 7 } else { 0 }) }
-    }
+    for i in at..p { crc = CRC8[(crc ^ data[i]).to_u64()] }
     if crc != data[p] || depths[bits_code] > 24 { return .None }
     .Some(FlacFrame {
         body: p + 1, block, assignment, bits: depths[bits_code], number, variable: (data[at + 1] & 1) == 1,
@@ -218,7 +228,7 @@ priv fn FlacDecoder.mix(d: FlacDecoder, f: FlacFrame, mut out: Vec<f32>) {
 @overflow(wrap)
 priv fn window(data: [u8], pos: u64) -> u64 {
     let at = pos >> 3
-    if at + 8 <= data.len() { peek(data, pos) } else { window_at_end(data, pos) }
+    if data.len() >= 8 && at <= data.len() - 8 { peek(data, pos) } else { window_at_end(data, pos) }
 }
 
 @cold
@@ -336,49 +346,107 @@ priv fn read_residual(data: [u8], mut pos: u64, order: u64, mut samples: [i32]) 
             continue
         }
         // How many codes to expect in one load of 57 bits, at about k + 3 bits each.
-        if parameter <= 8 {
-            read_rice(data, mut pos, parameter, 4, mut samples[at..until])?
+        if parameter == 0 {
+            read_rice_zero(data, mut pos, mut samples[at..until])?
+        } else if parameter <= 8 {
+            read_rice_4(data, mut pos, parameter, mut samples[at..until])?
         } else if parameter <= 13 {
-            read_rice(data, mut pos, parameter, 3, mut samples[at..until])?
+            read_rice_3(data, mut pos, parameter, mut samples[at..until])?
         } else {
-            read_rice(data, mut pos, parameter, 2, mut samples[at..until])?
+            read_rice_2(data, mut pos, parameter, mut samples[at..until])?
         }
         at = until
     }
 }
 
-/// Read Rice codes with `k` low bits, `group` at a time when they fit in one load.
 @inline(always)
+priv fn write_group(mut dst: [i32], vals: [i32; 4], group: u64) {
+    assert dst.len() == group
+    for j in 0..group { dst[j] = vals[j] }
+}
+
+/// Read Rice codes with `k == 0`, four at a time.
 @overflow(wrap)
-priv fn read_rice(data: [u8], mut pos: u64, k: u64, group: u64, mut run: [i32]) fails { Corrupt } {
+priv fn read_rice_zero(data: [u8], mut pos: u64, mut run: [i32]) fails { Corrupt } {
     let n = run.len()
     let at = pos
     let i = 0u64
+    let safe = if data.len() >= 8 { (data.len() - 8) * 8 } else { 0 }
     while i < n {
-        if i + group <= n {
-            let word = window(data, at)
+        if i + 4 <= n && at < safe {
+            let word = peek(data, at)
+            let q0 = (word | 1).leading_zeros()
+            word = word << (q0 + 1)
+            let q1 = (word | 1).leading_zeros()
+            word = word << (q1 + 1)
+            let q2 = (word | 1).leading_zeros()
+            word = word << (q2 + 1)
+            let q3 = (word | 1).leading_zeros()
+            let used = q0 + q1 + q2 + q3 + 4
+            if used <= 57 {
+                write_group(mut run[i..i + 4], [unfold(q0), unfold(q1), unfold(q2), unfold(q3)], 4)
+                at += used
+                i += 4
+                continue
+            }
+        }
+        let quotient = read_unary(data, mut at)?
+        if quotient >= 1u64 << 32 { fail Corrupt {} }
+        run[i] = unfold(quotient)
+        i += 1
+    }
+    pos = at
+}
+
+/// Read Rice codes with `k > 0`, `group` at a time when they fit in one 57-bit load.
+@inline(always)
+@overflow(wrap)
+priv fn read_rice_group(data: [u8], mut pos: u64, k: u64, group: u64, mut run: [i32]) fails { Corrupt } {
+    let n = run.len()
+    let at = pos
+    let step = k + 1
+    let rem_shift = 64 - k
+    let safe = if data.len() >= 8 { (data.len() - 8) * 8 } else { 0 }
+    let i = 0u64
+    while i < n {
+        if i + group <= n && at < safe {
+            let word = peek(data, at)
             let used = 0u64
+            let vals: [i32; 4] = [0; 4]
             for j in 0..group {
-                // `| 1` bounds the count when the word is empty; `used` is then too large anyway.
                 let quotient = (word | 1).leading_zeros()
-                let rest = (word << quotient) << 1
-                run[i + j] = unfold((quotient << k) | ((rest >> 1) >> (63 - k)))
-                word = rest << k
-                used += quotient + 1 + k
+                let adv = quotient + step
+                let rem = ((word << quotient) << 1) >> rem_shift
+                word = word << adv
+                used += adv
+                vals[j] = unfold((quotient << k) | rem)
             }
             if used <= 57 {
+                write_group(mut run[i..i + group], vals, group)
                 at += used
                 i += group
                 continue
             }
         }
-        // A long code: take one the careful way.
+        // A long code or near end of input: take one the careful way.
         let quotient = read_unary(data, mut at)?
         if quotient >= (1u64 << 32) >> k { fail Corrupt {} }
         run[i] = unfold((quotient << k) | read_unsigned(data, mut at, k))
         i += 1
     }
     pos = at
+}
+
+priv fn read_rice_4(data: [u8], mut pos: u64, k: u64, mut run: [i32]) fails { Corrupt } {
+    read_rice_group(data, mut pos, k, 4, mut run)?
+}
+
+priv fn read_rice_3(data: [u8], mut pos: u64, k: u64, mut run: [i32]) fails { Corrupt } {
+    read_rice_group(data, mut pos, k, 3, mut run)?
+}
+
+priv fn read_rice_2(data: [u8], mut pos: u64, k: u64, mut run: [i32]) fails { Corrupt } {
+    read_rice_group(data, mut pos, k, 2, mut run)?
 }
 
 @overflow(wrap)
@@ -393,97 +461,174 @@ priv fn restore_fixed(order: u64, mut s: [i32]) {
     }
 }
 
-/// Orders that occur in practice are each compiled separately; CD audio is limited to 12.
+/// Restore an LPC subframe. Trailing coefficients `c[order..32]` are zero, so one SIMD kernel
+/// covers every order up to 9 (covering typical 16-bit FLAC), and a second covers orders up to 17.
 priv fn restore_lpc(c: [i32; 32], order: u64, shift: i32, narrow: bool, mut s: [i32]) {
-    if narrow { restore_narrow_by_order(c, order, shift, mut s) } else { restore_wide_by_order(c, order, shift, mut s) }
-}
-
-priv fn restore_narrow_by_order(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
-    match order {
-        1 => restore_narrow(c, 1, shift, mut s),
-        2 => restore_narrow(c, 2, shift, mut s),
-        3 => restore_narrow(c, 3, shift, mut s),
-        4 => restore_narrow(c, 4, shift, mut s),
-        5 => restore_narrow(c, 5, shift, mut s),
-        6 => restore_narrow(c, 6, shift, mut s),
-        7 => restore_narrow(c, 7, shift, mut s),
-        8 => restore_narrow(c, 8, shift, mut s),
-        9 => restore_narrow(c, 9, shift, mut s),
-        10 => restore_narrow(c, 10, shift, mut s),
-        11 => restore_narrow(c, 11, shift, mut s),
-        12 => restore_narrow(c, 12, shift, mut s),
-        13 => restore_narrow(c, 13, shift, mut s),
-        14 => restore_narrow(c, 14, shift, mut s),
-        15 => restore_narrow(c, 15, shift, mut s),
-        16 => restore_narrow(c, 16, shift, mut s),
-        _ => restore_narrow(c, order, shift, mut s),
+    if narrow {
+        if order <= 4 {
+            restore_narrow_4(c, order, shift, mut s)
+        } else if order <= 9 {
+            restore_narrow_9(c, order, shift, mut s)
+        } else if order <= 17 {
+            restore_narrow_17(c, order, shift, mut s)
+        } else {
+            restore_narrow_any(c, order, shift, mut s)
+        }
+    } else {
+        if order <= 8 {
+            restore_wide_8(c, order, shift, mut s)
+        } else if order <= 12 {
+            restore_wide_12(c, order, shift, mut s)
+        } else {
+            restore_wide_any(c, order, shift, mut s)
+        }
     }
 }
 
-priv fn restore_wide_by_order(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
-    match order {
-        1 => restore_wide(c, 1, shift, mut s),
-        2 => restore_wide(c, 2, shift, mut s),
-        3 => restore_wide(c, 3, shift, mut s),
-        4 => restore_wide(c, 4, shift, mut s),
-        5 => restore_wide(c, 5, shift, mut s),
-        6 => restore_wide(c, 6, shift, mut s),
-        7 => restore_wide(c, 7, shift, mut s),
-        8 => restore_wide(c, 8, shift, mut s),
-        9 => restore_wide(c, 9, shift, mut s),
-        10 => restore_wide(c, 10, shift, mut s),
-        11 => restore_wide(c, 11, shift, mut s),
-        12 => restore_wide(c, 12, shift, mut s),
-        13 => restore_wide(c, 13, shift, mut s),
-        14 => restore_wide(c, 14, shift, mut s),
-        15 => restore_wide(c, 15, shift, mut s),
-        16 => restore_wide(c, 16, shift, mut s),
-        _ => restore_wide(c, order, shift, mut s),
-    }
-}
-
-/// `sums[j]` is what the samples before `last` contribute to the prediction `j` samples after it. The sums
-/// stay in registers: reading back samples that were just written would make vector loads wait for the
-/// writes. And `last` joins them one step late, so that only one multiplication has to finish before the
-/// next sample can start.
+/// Shift an `i32x8` down by one lane, inserting `top` into lane 7.
 @inline(always)
+priv fn shift_down(v: simd<i32, 8>, top: i32) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([
+        v.lane(1), v.lane(2), v.lane(3), v.lane(4), v.lane(5), v.lane(6), v.lane(7), top,
+    ])
+}
+
+/// Narrow LPC for orders 1..=4, kept entirely in scalar registers.
 @overflow(wrap)
-priv fn restore_narrow(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+priv fn restore_narrow_4(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+    let (c0, c1, c2, c3) = (c[0], c[1], c[2], c[3])
+    let (s1, s2, s3) = (0i32, 0i32, 0i32)
+    for x in s[0..order - 1] {
+        s1 = s2 + c1 * x
+        s2 = s3 + c2 * x
+        s3 = c3 * x
+    }
+    let last = s[order - 1]
+    for i in order..s.len() {
+        let x = s[i] + ((s1 + c0 * last) >> shift)
+        s[i] = x
+        s1 = s2 + c1 * last
+        s2 = s3 + c2 * last
+        s3 = c3 * last
+        last = x
+    }
+}
+
+/// Narrow LPC for orders 5..=9. Keeping `s1` in a scalar register and `c[2..10]` in a single SIMD
+/// vector gives the vector update two iterations of slack, hiding GPR<->vector transfer latency.
+@overflow(wrap)
+priv fn restore_narrow_9(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+    let (c0, c1) = (c[0], c[1])
+    let vc = std.simd.i32x8.from_array([c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]])
+    let s1 = 0i32
+    let v = std.simd.i32x8.splat(0)
+    for x in s[0..order - 1] {
+        s1 = v.lane(0) + c1 * x
+        v = shift_down(v, 0) + vc * std.simd.i32x8.splat(x)
+    }
+    let last = s[order - 1]
+    for i in order..s.len() {
+        let x = s[i] + ((s1 + c0 * last) >> shift)
+        s[i] = x
+        s1 = v.lane(0) + c1 * last
+        v = shift_down(v, 0) + vc * std.simd.i32x8.splat(last)
+        last = x
+    }
+}
+
+/// Narrow LPC for orders 10..=17, using two SIMD vectors for `c[2..18]`.
+@overflow(wrap)
+priv fn restore_narrow_17(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+    let (c0, c1) = (c[0], c[1])
+    let vc0 = std.simd.i32x8.from_array([c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]])
+    let vc1 = std.simd.i32x8.from_array([c[10], c[11], c[12], c[13], c[14], c[15], c[16], c[17]])
+    let s1 = 0i32
+    let v0 = std.simd.i32x8.splat(0)
+    let v1 = std.simd.i32x8.splat(0)
+    for x in s[0..order - 1] {
+        let vx = std.simd.i32x8.splat(x)
+        s1 = v0.lane(0) + c1 * x
+        v0 = shift_down(v0, v1.lane(0)) + vc0 * vx
+        v1 = shift_down(v1, 0) + vc1 * vx
+    }
+    let last = s[order - 1]
+    for i in order..s.len() {
+        let x = s[i] + ((s1 + c0 * last) >> shift)
+        s[i] = x
+        let vl = std.simd.i32x8.splat(last)
+        s1 = v0.lane(0) + c1 * last
+        v0 = shift_down(v0, v1.lane(0)) + vc0 * vl
+        v1 = shift_down(v1, 0) + vc1 * vl
+        last = x
+    }
+}
+
+@overflow(wrap)
+priv fn restore_narrow_any(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
     assert order >= 1 && order <= 32
     let sums: [i32; 33] = [0; 33]
-    for x in s[0..order - 1] { predict_i32(c, order, x, mut sums) }
+    for x in s[0..order - 1] {
+        for j in 0..order { sums[j] = sums[j + 1] + c[j] * x }
+    }
     let last = s[order - 1]
     for i in order..s.len() {
         let x = s[i] + ((sums[1] + c[0] * last) >> shift)
         s[i] = x
-        predict_i32(c, order, last, mut sums)
+        for j in 0..order { sums[j] = sums[j + 1] + c[j] * last }
         last = x
     }
 }
 
-@inline(always)
 @overflow(wrap)
-priv fn predict_i32(c: [i32; 32], order: u64, x: i32, mut sums: [i32; 33]) {
-    for j in 0..order { sums[j] = sums[j + 1] + c[j] * x }
+priv fn restore_wide_8(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+    let sums: [i64; 9] = [0; 9]
+    let c0 = c[0].to_i64()
+    for x in s[0..order - 1] {
+        let x64 = x.to_i64()
+        for j in 1..8 { sums[j] = sums[j + 1] + c[j].to_i64() * x64 }
+    }
+    let last = s[order - 1].to_i64()
+    let sh = shift.to_i64()
+    for i in order..s.len() {
+        let x = s[i] + ((sums[1] + c0 * last) >> sh).to_i32()
+        s[i] = x
+        for j in 1..8 { sums[j] = sums[j + 1] + c[j].to_i64() * last }
+        last = x.to_i64()
+    }
 }
 
-@inline(always)
 @overflow(wrap)
-priv fn restore_wide(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+priv fn restore_wide_12(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
+    let sums: [i64; 13] = [0; 13]
+    let c0 = c[0].to_i64()
+    for x in s[0..order - 1] {
+        let x64 = x.to_i64()
+        for j in 1..12 { sums[j] = sums[j + 1] + c[j].to_i64() * x64 }
+    }
+    let last = s[order - 1].to_i64()
+    let sh = shift.to_i64()
+    for i in order..s.len() {
+        let x = s[i] + ((sums[1] + c0 * last) >> sh).to_i32()
+        s[i] = x
+        for j in 1..12 { sums[j] = sums[j + 1] + c[j].to_i64() * last }
+        last = x.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn restore_wide_any(c: [i32; 32], order: u64, shift: i32, mut s: [i32]) {
     assert order >= 1 && order <= 32
     let sums: [i64; 33] = [0; 33]
-    for x in s[0..order - 1] { predict_i64(c, order, x, mut sums) }
-    let last = s[order - 1]
-    for i in order..s.len() {
-        let x = s[i] + ((sums[1] + c[0].to_i64() * last.to_i64()) >> shift.to_i64()).to_i32()
-        s[i] = x
-        predict_i64(c, order, last, mut sums)
-        last = x
+    for x in s[0..order - 1] {
+        let x64 = x.to_i64()
+        for j in 0..order { sums[j] = sums[j + 1] + c[j].to_i64() * x64 }
     }
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn predict_i64(c: [i32; 32], order: u64, x: i32, mut sums: [i64; 33]) {
-    for j in 0..order { sums[j] = sums[j + 1] + c[j].to_i64() * x.to_i64() }
+    let last = s[order - 1].to_i64()
+    let sh = shift.to_i64()
+    for i in order..s.len() {
+        let x = s[i] + ((sums[1] + c[0].to_i64() * last) >> sh).to_i32()
+        s[i] = x
+        for j in 0..order { sums[j] = sums[j + 1] + c[j].to_i64() * last }
+        last = x.to_i64()
+    }
 }
