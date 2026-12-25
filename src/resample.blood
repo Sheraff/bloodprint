@@ -111,12 +111,14 @@ priv fn Filter16.new(rate: u64, out_rate: u64) -> Filter16 {
     if rate == out_rate { return Filter16 { taps: 0, bank: [], out_rate: 1, step: 1, index: 0, frac: 0 } }
     let factor = std.num.min(out_rate.to_f64() * CUTOFF / rate.to_f64(), 1.0)
     let taps = (FILTER_SIZE / factor).ceil().to_u64()
-    let bank = Vec.with_capacity<i16>(taps * 256)
+    // At an integer rate ratio, every output lands on phase zero, even across block boundaries.
+    let phases = if rate % out_rate == 0 { 1u64 } else { PHASES_16.to_u64() }
+    let bank = Vec.with_capacity<i16>(taps * phases)
     let row = std.Vec.filled(taps, 0.0f64)
-    for phase in 0..256 {
+    for phase in 0..phases {
         let norm = 0.0
         for i in 0..taps {
-            row[i] = windowed_sinc(i, taps, phase.to_f64() / 256.0, factor)
+            row[i] = windowed_sinc(i, taps, phase.to_f64() / PHASES_16.to_f64(), factor)
             norm += row[i]
         }
         for i in 0..taps {
@@ -138,6 +140,7 @@ priv fn Filter16.new(rate: u64, out_rate: u64) -> Filter16 {
 @inline
 priv fn q15(sum: i32) -> i16 { std.num.clamp((sum + 16384) >> 15, -32768, 32767).to_i16() }
 
+@inline(always)
 @overflow(wrap)
 priv fn dot16(x: [i16], h: [i16]) -> i32 {
     let n = h.len()
@@ -169,7 +172,10 @@ priv fn Filter16.run(mut f: Filter16, src: [i16], mut out: Vec<i16>) -> u64 {
         } else {
             let start = at.to_u64()
             if start + f.taps > n { break }
-            out.push(q15(dot16(src[start..start + f.taps], h)))
+            let x = src[start..start + f.taps]
+            // Give the compiler a constant loop bound for 44100 to 11025 Hz.
+            let sum = if h.len() == 80 { dot16(x, h[0..80]) } else { dot16(x, h) }
+            out.push(q15(sum))
         }
         f.frac += part
         f.index += whole
@@ -210,17 +216,33 @@ priv fn Mixer.push_frames(mut m: Mixer, samples: [i16], mut out: Vec<i16>) {
     let at = 0u64
     while at < frames {
         let take = std.num.min(frames - at, BLOCK - m.block.len())
-        for i in at..at + take {
-            m.block.push(if channels == 1 {
-                samples[i]
-            } else {
+        if channels == 1 {
+            append_slice(mut m.block, samples[at..at + take])
+        } else if channels == 2 {
+            mix_stereo(samples[2 * at..2 * (at + take)], mut m.block)
+        } else {
+            for i in at..at + take {
                 let sum = 0i32
                 for x in samples[i * channels..(i + 1) * channels] { sum += x.to_i32() }
-                (sum / channels.to_i32()).to_i16()
-            })
+                m.block.push((sum / channels.to_i32()).to_i16())
+            }
         }
         at += take
         if m.block.len() == BLOCK { m.flush(mut out) }
+    }
+}
+
+/// Average whole stereo frames in blocks so the loop can vectorize. Division rounds toward zero.
+@overflow(wrap)
+priv fn mix_stereo(samples: [i16], mut out: Vec<i16>) {
+    let block: [i16; 128] = [0; 128]
+    let at = 0u64
+    while at < samples.len() / 2 {
+        let n = std.num.min(samples.len() / 2 - at, 128)
+        let stereo = samples[2 * at..2 * (at + n)]
+        for i in 0..n { block[i] = ((stereo[2 * i].to_i32() + stereo[2 * i + 1].to_i32()) / 2).to_i16() }
+        append_slice(mut out, block[0..n])
+        at += n
     }
 }
 
