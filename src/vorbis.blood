@@ -13,6 +13,7 @@ priv struct Codebook {
     /// The index in `VorbisSetup.entries` of a table for the first `root_bits` bits of a code.
     root: u64
     root_bits: u64
+    root_mask: u64
     longest: u64
     /// The index in `VorbisSetup.vectors` of entry 0; there are none for books that only code numbers.
     vectors: u64
@@ -95,8 +96,10 @@ pub struct VorbisDecoder {
     priv last: u64
     priv finished: bool
     /// Per channel, the residue and the floor.
-    priv lines: [Vec<f32>; 2]
-    priv curves: [Vec<f32>; 2]
+    priv line0: Vec<f32>
+    priv line1: Vec<f32>
+    priv curve0: Vec<f32>
+    priv curve1: Vec<f32>
     /// Scratch space for `read_curve`: at most 31 partitions of 8 points, and the two ends.
     priv heights: [i64; 250]
     priv classified: Vec<u8>
@@ -172,8 +175,10 @@ pub fn VorbisDecoder.open(data: [u8]) -> Option<VorbisDecoder> {
         produced: 0
         last: if marked { (samples + step - 1) / step } else { std.u64.MAX }
         finished: false
-        lines: [std.Vec.filled(long_size / 2 + 8, 0.0f32), std.Vec.filled(long_size / 2 + 8, 0.0f32)]
-        curves: [std.Vec.filled(long_size / 2 + 8, 0.0f32), std.Vec.filled(long_size / 2 + 8, 0.0f32)]
+        line0: std.Vec.filled(long_size / 2 + 8, 0.0f32)
+        line1: std.Vec.filled(long_size / 2 + 8, 0.0f32)
+        curve0: std.Vec.filled(long_size / 2 + 8, 0.0f32)
+        curve1: std.Vec.filled(long_size / 2 + 8, 0.0f32)
         heights: [0; 250]
         classified: []
     })
@@ -269,7 +274,9 @@ priv fn read_codebook(data: [u8], mut pos: u64, end: u64, mut s: VorbisSetup) fa
         }
     }
     let (root, root_bits, longest) = build_codes(lengths, mut s.entries)?
-    s.books.push(Codebook { dimensions, root, root_bits, longest, vectors, has_vectors: lookup > 0 })
+    s.books.push(Codebook {
+        dimensions, root, root_bits, root_mask: (1u64 << root_bits) - 1, longest, vectors, has_vectors: lookup > 0,
+    })
 }
 
 /// The number format of codebooks: 21 bits of mantissa, 10 of exponent and a sign.
@@ -501,16 +508,27 @@ pub fn VorbisDecoder.next(mut d: VorbisDecoder, data: [u8], mut out: Vec<f32>) -
     true
 }
 
+/// Read the entry number of one code using a pre-sliced root table. Codes of up to 32 bits fit in any word from `peek_low`.
+@inline(always)
+@overflow(wrap)
+priv fn read_entry_fast(entries: [u32], root: [u32], root_bits: u64, root_mask: u64, word: u64, mut length: u64) -> u64 {
+    let entry = root[word & root_mask]
+    if entry >= VORBIS_NODE { entry = follow_nodes(entries, root_bits, entry, word) }
+    length = (entry >> 24).to_u64()
+    (entry & 0xff_ffff).to_u64()
+}
+
 /// Read the entry number of one code. Codes of up to 32 bits fit in any word from `peek_low`.
 @inline(always)
 @overflow(wrap)
 priv fn read_entry(entries: [u32], book: Codebook, word: u64, mut length: u64) -> u64 {
-    let entry = entries[book.root + (word & ((1u64 << book.root_bits) - 1))]
+    let entry = entries[book.root + (word & book.root_mask)]
     if entry >= VORBIS_NODE { entry = follow_nodes(entries, book.root_bits, entry, word) }
     length = (entry >> 24).to_u64()
     (entry & 0xff_ffff).to_u64()
 }
 
+@cold
 @overflow(wrap)
 priv fn follow_nodes(entries: [u32], root_bits: u64, node: u32, word: u64) -> u32 {
     let entry = node
@@ -562,50 +580,57 @@ priv fn VorbisDecoder.decode_packet(mut d: VorbisDecoder, end: u64) fails { Corr
 
     let bins = if mode.long { d.renderer.long_bins } else { d.renderer.short_bins }
     let read = try d.read_block(mode, mut pos, end, size / 2, bins)
+    let padded = (bins + 7) / 8 * 8
     let coupled = d.setup.mappings[mode.mapping].coupled
     for step in 0..coupled.len() {
         let (magnitude, _) = coupled[coupled.len() - 1 - step]
-        uncouple(mut d.lines, magnitude, bins)
+        if magnitude == 0 {
+            uncouple(mut d.line0.slice_mut(0, padded), mut d.line1.slice_mut(0, padded), bins)
+        } else {
+            uncouple(mut d.line1.slice_mut(0, padded), mut d.line0.slice_mut(0, padded), bins)
+        }
     }
-    mix_channels(mut d.lines, d.curves, d.channels, bins)
+    mix_channels(
+        mut d.line0.slice_mut(0, padded), d.line1[0..padded], d.curve0[0..padded], d.curve1[0..padded], d.channels, bins,
+    )
     let start = middle - size / 2
     if mode.long {
-        d.renderer.add_long(d.lines[0], start, rise, fall)
+        d.renderer.add_long(d.line0, start, rise, fall)
     } else {
-        d.renderer.add_short(d.lines[0], start, 1, 1)
+        d.renderer.add_short(d.line0, start, 1, 1)
     }
     if read is .Err(e) { fail e }
 }
 
-/// Undo the coupling of a pair of channels: whichever of the two is larger is coded as is, in `magnitude`, and the other by
+/// Undo the coupling of a pair of channels: whichever of the two is larger is coded as is, in `mag`, and the other by
 /// its distance from it. All of this file's vectors have at least eight lines to spare.
 @overflow(wrap)
-priv fn uncouple(mut lines: [Vec<f32>; 2], magnitude: u64, bins: u64) {
+priv fn uncouple(mut mag: [f32], mut ang: [f32], bins: u64) {
     let zero = std.simd.f32x8.splat(0.0)
     let i = 0u64
     while i < bins {
-        let m = std.simd.f32x8.load_slice(lines[magnitude], i)
-        let a = std.simd.f32x8.load_slice(lines[1 - magnitude], i)
+        let m = std.simd.f32x8.load_slice(mag, i)
+        let a = std.simd.f32x8.load_slice(ang, i)
         let toward_zero = std.simd.f32x8.select(m > zero, a, -a)
         let first = std.simd.f32x8.select(a > zero, m, m + toward_zero)
         let second = std.simd.f32x8.select(a > zero, m - toward_zero, m)
-        first.store_slice(mut lines[magnitude], i)
-        second.store_slice(mut lines[1 - magnitude], i)
+        first.store_slice(mut mag, i)
+        second.store_slice(mut ang, i)
         i += 8
     }
 }
 
-/// Multiply residues by their floors, and leave the average of the channels in the first.
+/// Multiply residues by their floors, and leave the average of the channels in `left`.
 @overflow(wrap)
-priv fn mix_channels(mut lines: [Vec<f32>; 2], curves: [Vec<f32>; 2], channels: u64, bins: u64) {
+priv fn mix_channels(mut left: [f32], right: [f32], curve0: [f32], curve1: [f32], channels: u64, bins: u64) {
     let half = std.simd.f32x8.splat(0.5)
     let i = 0u64
     while i < bins {
-        let mixed = std.simd.f32x8.load_slice(lines[0], i) * std.simd.f32x8.load_slice(curves[0], i)
+        let mixed = std.simd.f32x8.load_slice(left, i) * std.simd.f32x8.load_slice(curve0, i)
         if channels == 2 {
-            mixed = std.simd.f32x8.fma(std.simd.f32x8.load_slice(lines[1], i), std.simd.f32x8.load_slice(curves[1], i), mixed) * half
+            mixed = std.simd.f32x8.fma(std.simd.f32x8.load_slice(right, i), std.simd.f32x8.load_slice(curve1, i), mixed) * half
         }
-        mixed.store_slice(mut lines[0], i)
+        mixed.store_slice(mut left, i)
         i += 8
     }
 }
@@ -613,14 +638,18 @@ priv fn mix_channels(mut lines: [Vec<f32>; 2], curves: [Vec<f32>; 2], channels: 
 /// Read the floors into `curves` and residues into `lines`, both up to `bins` of `size` values.
 priv fn VorbisDecoder.read_block(mut d: VorbisDecoder, mode: Mode, mut pos: u64, end: u64, size: u64, bins: u64) fails { Corrupt } {
     let silent: [bool; 2] = [true, true]
-    for channel in 0..d.channels {
-        clear(mut d.lines[channel].slice_mut(0, bins))
-        clear(mut d.curves[channel].slice_mut(0, bins))
+    clear(mut d.line0.slice_mut(0, bins))
+    clear(mut d.curve0.slice_mut(0, bins))
+    if d.channels == 2 {
+        clear(mut d.line1.slice_mut(0, bins))
+        clear(mut d.curve1.slice_mut(0, bins))
     }
     let mapping = d.setup.mappings[mode.mapping]
-    for channel in 0..d.channels {
-        let floor = d.setup.floors[mapping.floors[mapping.parts[channel]]]
-        silent[channel] = !read_curve(d.setup, floor, d.packet, mut pos, end, bins, mut d.heights, mut d.curves[channel])?
+    let floor0 = d.setup.floors[mapping.floors[mapping.parts[0]]]
+    silent[0] = !read_curve(d.setup, floor0, d.packet, mut pos, end, bins, mut d.heights, mut d.curve0.slice_mut(0, bins))?
+    if d.channels == 2 {
+        let floor1 = d.setup.floors[mapping.floors[mapping.parts[1]]]
+        silent[1] = !read_curve(d.setup, floor1, d.packet, mut pos, end, bins, mut d.heights, mut d.curve1.slice_mut(0, bins))?
     }
     // A coupled channel is needed if its partner is.
     for (a, b) in mapping.coupled {
@@ -642,7 +671,8 @@ priv fn VorbisDecoder.read_block(mut d: VorbisDecoder, mode: Mode, mut pos: u64,
         let residue = d.setup.residues[mapping.residues[part]]
         let last = part + 1 == mapping.part_count
         read_residue(
-            d.setup, residue, d.packet, mut pos, end, chosen, count, silent, size, bins, last, mut d.classified, mut d.lines,
+            d.setup, residue, d.packet, mut pos, end, chosen, count, silent, size, bins, last, mut d.classified,
+            mut d.line0.slice_mut(0, bins), mut d.line1.slice_mut(0, bins),
         )?
     }
 }
@@ -650,7 +680,7 @@ priv fn VorbisDecoder.read_block(mut d: VorbisDecoder, mode: Mode, mut pos: u64,
 /// Draw a floor into `curve[..bins]`. `false` if the channel is silent.
 priv fn read_curve(
     s: VorbisSetup, f: Floor, data: [u8], mut pos: u64, end: u64, bins: u64, mut heights: [i64; 250],
-    mut curve: Vec<f32>,
+    mut curve: [f32],
 ) -> bool fails { Corrupt } {
     if take_low(data, mut pos, 1) == 0 { return false }
     let ranges: [i64; 4] = [256, 128, 86, 64]
@@ -735,11 +765,12 @@ priv fn draw_line(x0: u64, y0: i64, x1: u64, y1: i64, bins: u64, mut curve: [f32
     }
 }
 
-/// Add up a residue into `lines[..bins]` of the `count` channels in `chosen`. If `last`, stop once nothing useful remains.
+/// Add up a residue into `line0[..bins]` and `line1[..bins]` for the `count` channels in `chosen`.
+/// If `last`, stop once nothing useful remains.
 @overflow(wrap)
 priv fn read_residue(
     s: VorbisSetup, r: Residue, data: [u8], mut pos: u64, end: u64, chosen: [u64; 2], count: u64, silent: [bool; 2],
-    size: u64, bins: u64, last: bool, mut classified: Vec<u8>, mut lines: [Vec<f32>; 2],
+    size: u64, bins: u64, last: bool, mut classified: Vec<u8>, mut line0: [f32], mut line1: [f32],
 ) fails { Corrupt } {
     // Kind 2 is one vector with the channels' values interleaved.
     let interleaved = r.kind == 2
@@ -755,11 +786,15 @@ priv fn read_residue(
     let partitions = (limit - r.begin) / r.partition
     let useful = if interleaved { bins * count } else { bins }
     let per_code = s.books[r.class_book].dimensions
-    if classified.len() < vectors * (partitions + per_code) {
-        classified.append_move(std.Vec.filled(vectors * (partitions + per_code) - classified.len(), 0u8))
-    }
     let stride = partitions + per_code
-    for pass in 0..std.num.max(r.passes, 1) {
+    if classified.len() < vectors * stride {
+        classified.append_move(std.Vec.filled(vectors * stride - classified.len(), 0u8))
+    }
+    let cls = classified.slice_mut(0, vectors * stride)
+    let entries: [u32] = s.entries
+    let table_vectors: [f32] = s.vectors
+    let passes = std.num.max(r.passes, 1)
+    for pass in 0..passes {
         let partition = 0u64
         while partition < partitions {
             if pass == 0 {
@@ -768,7 +803,7 @@ priv fn read_residue(
                     // One number holds the classes of several partitions, the first in its highest digit.
                     let code = next_entry(s, r.class_book, data, mut pos, end)?
                     for back in 1..per_code + 1 {
-                        classified[v * stride + partition + per_code - back] = (code % r.classes).to_u8()
+                        cls[v * stride + partition + per_code - back] = (code % r.classes).to_u8()
                         code = code / r.classes
                     }
                 }
@@ -776,19 +811,27 @@ priv fn read_residue(
             for _ in 0..per_code {
                 if partition >= partitions { break }
                 let from = r.begin + partition * r.partition
-                if last && from >= useful && pass + 1 == std.num.max(r.passes, 1) { return }
+                if last && from >= useful && pass + 1 == passes { return }
                 for v in 0..vectors {
                     if !interleaved && silent[chosen[v]] { continue }
-                    let book = r.books[classified[v * stride + partition].to_u64()][pass]
+                    let book = r.books[cls[v * stride + partition].to_u64()][pass]
                     if book == 0 { continue }
                     let b = s.books[book - 1]
                     if from >= useful {
-                        skip_vectors(s.entries, b, data, mut pos, end, r.partition / b.dimensions)
+                        skip_vectors(entries, b, data, mut pos, end, r.partition / b.dimensions)
                     } else if interleaved && count == 2 {
-                        add_pairs(s, b, data, mut pos, end, from, r.partition, useful, chosen, mut lines)
+                        if chosen[0] == 0 {
+                            add_pairs(entries, table_vectors, b, data, mut pos, end, from, r.partition, useful, mut line0, mut line1)
+                        } else {
+                            add_pairs(entries, table_vectors, b, data, mut pos, end, from, r.partition, useful, mut line1, mut line0)
+                        }
                     } else {
                         let spread = if r.kind == 0 { r.partition / b.dimensions } else { 1 }
-                        add_vectors(s, b, data, mut pos, end, from, r.partition, useful, spread, mut lines[chosen[v]])
+                        if chosen[v] == 0 {
+                            add_vectors(entries, table_vectors, b, data, mut pos, end, from, r.partition, useful, spread, mut line0)
+                        } else {
+                            add_vectors(entries, table_vectors, b, data, mut pos, end, from, r.partition, useful, spread, mut line1)
+                        }
                     }
                     if pos > end { fail Corrupt {} }
                 }
@@ -801,13 +844,18 @@ priv fn read_residue(
 /// Pass over `count` codes. Several are taken from each load, as long as the longest would fit.
 @overflow(wrap)
 priv fn skip_vectors(entries: [u32], b: Codebook, data: [u8], mut pos: u64, end: u64, count: u64) {
+    let root = entries[b.root..b.root + (1u64 << b.root_bits)]
+    let root_bits = b.root_bits
+    let mask = b.root_mask
+    let limit = 57 - b.longest
     let left = count
     while left > 0 && pos <= end {
         let word = peek_low(data, pos)
         let used = 0u64
-        while left > 0 && used + b.longest <= 57 {
-            let length = 0u64
-            let _ = read_entry(entries, b, word, mut length)
+        while left > 0 && used <= limit {
+            let entry = root[word & mask]
+            if entry >= VORBIS_NODE { entry = follow_nodes(entries, root_bits, entry, word) }
+            let length = (entry >> 24).to_u64()
             word = word >> length
             used += length
             left -= 1
@@ -816,29 +864,74 @@ priv fn skip_vectors(entries: [u32], b: Codebook, data: [u8], mut pos: u64, end:
     }
 }
 
+/// Add vectors to an aligned, in-bounds stretch of interleaved stereo, with compile-time `dim` (2, 4 or 8).
+@inline(always)
+@overflow(wrap)
+priv fn add_pairs_aligned(
+    entries: [u32], vectors: [f32], b: Codebook, dim: u64, data: [u8], mut pos: u64, end: u64,
+    mut ch0: [f32], mut ch1: [f32],
+) {
+    let root = entries[b.root..b.root + (1u64 << b.root_bits)]
+    let root_bits = b.root_bits
+    let mask = b.root_mask
+    let limit = 57 - b.longest
+    let base = b.vectors
+    let count = ch0.len()
+    let half = dim >> 1
+    let k = 0u64
+    while k + half <= count && pos <= end {
+        let word = peek_low(data, pos)
+        let used = 0u64
+        while k + half <= count && used <= limit {
+            let length = 0u64
+            let entry = read_entry_fast(entries, root, root_bits, mask, word, mut length)
+            word = word >> length
+            used += length
+            let v = base + entry * dim
+            for i in 0..half {
+                ch0[k + i] += vectors[v + 2 * i]
+                ch1[k + i] += vectors[v + 2 * i + 1]
+            }
+            k += half
+        }
+        pos += used
+    }
+}
+
 /// Add vectors to a stretch of interleaved stereo that starts at `from`. Encoders use vectors of 2, 4 or 8 values here.
 @overflow(wrap)
 priv fn add_pairs(
-    s: VorbisSetup, b: Codebook, data: [u8], mut pos: u64, end: u64, from: u64, size: u64, useful: u64, chosen: [u64; 2],
-    mut lines: [Vec<f32>; 2],
+    entries: [u32], vectors: [f32], b: Codebook, data: [u8], mut pos: u64, end: u64, from: u64, size: u64, useful: u64,
+    mut ch0: [f32], mut ch1: [f32],
 ) {
+    if (from & 1) == 0 && (size & 1) == 0 && from + size <= useful {
+        let to = from >> 1
+        let count = size >> 1
+        match b.dimensions {
+            2 => { add_pairs_aligned(entries, vectors, b, 2, data, mut pos, end, mut ch0[to..to + count], mut ch1[to..to + count]); return },
+            4 => { add_pairs_aligned(entries, vectors, b, 4, data, mut pos, end, mut ch0[to..to + count], mut ch1[to..to + count]); return },
+            8 => { add_pairs_aligned(entries, vectors, b, 8, data, mut pos, end, mut ch0[to..to + count], mut ch1[to..to + count]); return },
+            _ => {},
+        }
+    }
+    let root = entries[b.root..b.root + (1u64 << b.root_bits)]
+    let root_bits = b.root_bits
+    let mask = b.root_mask
+    let limit = 57 - b.longest
     let at = from
     while at < from + size && pos <= end {
         let word = peek_low(data, pos)
         let used = 0u64
-        while at < from + size && used + b.longest <= 57 {
+        while at < from + size && used <= limit {
             let length = 0u64
-            let entry = read_entry(s.entries, b, word, mut length)
+            let entry = read_entry_fast(entries, root, root_bits, mask, word, mut length)
             word = word >> length
             used += length
-            let vector = s.vectors.view_of()[b.vectors + entry * b.dimensions..b.vectors + (entry + 1) * b.dimensions]
-            if (at & 1) == 0 && (b.dimensions & 1) == 0 && at + b.dimensions <= useful {
-                let to = at >> 1
-                for i in 0..b.dimensions / 2 { lines[chosen[0]][to + i] += vector[2 * i] }
-                for i in 0..b.dimensions / 2 { lines[chosen[1]][to + i] += vector[2 * i + 1] }
-            } else {
-                for i in 0..b.dimensions {
-                    if at + i < useful { lines[chosen[(at + i) & 1]][(at + i) >> 1] += vector[i] }
+            let base = b.vectors + entry * b.dimensions
+            for i in 0..b.dimensions {
+                if at + i < useful {
+                    let dst = (at + i) >> 1
+                    if ((at + i) & 1) == 0 { ch0[dst] += vectors[base + i] } else { ch1[dst] += vectors[base + i] }
                 }
             }
             at += b.dimensions
@@ -850,19 +943,32 @@ priv fn add_pairs(
 /// Add vectors to `size` lines from `from`. Within a vector, values are `spread` lines apart.
 @overflow(wrap)
 priv fn add_vectors(
-    s: VorbisSetup, b: Codebook, data: [u8], mut pos: u64, end: u64, from: u64, size: u64, useful: u64, spread: u64,
-    mut lines: Vec<f32>,
+    entries: [u32], vectors: [f32], b: Codebook, data: [u8], mut pos: u64, end: u64, from: u64, size: u64, useful: u64,
+    spread: u64, mut out: [f32],
 ) {
-    for n in 0..size / b.dimensions {
-        if pos > end { return }
-        let length = 0u64
-        let entry = read_entry(s.entries, b, peek_low(data, pos), mut length)
-        pos += length
-        let start = from + (if spread == 1 { n * b.dimensions } else { n })
-        for i in 0..b.dimensions {
-            let at = start + i * spread
-            if at < useful { lines[at] += s.vectors[b.vectors + entry * b.dimensions + i] }
+    let root = entries[b.root..b.root + (1u64 << b.root_bits)]
+    let root_bits = b.root_bits
+    let mask = b.root_mask
+    let limit = 57 - b.longest
+    let count = size / b.dimensions
+    let n = 0u64
+    while n < count && pos <= end {
+        let word = peek_low(data, pos)
+        let used = 0u64
+        while n < count && used <= limit {
+            let length = 0u64
+            let entry = read_entry_fast(entries, root, root_bits, mask, word, mut length)
+            word = word >> length
+            used += length
+            let start = from + (if spread == 1 { n * b.dimensions } else { n })
+            let base = b.vectors + entry * b.dimensions
+            for i in 0..b.dimensions {
+                let at = start + i * spread
+                if at < useful { out[at] += vectors[base + i] }
+            }
+            n += 1
         }
+        pos += used
     }
 }
 
