@@ -393,6 +393,8 @@ pub fn Downsampler.resample(mut d: Downsampler, mut out: Vec<i16>) {
 pub fn Downsampler.finish(mut d: Downsampler, mut out: Vec<i16>) {
     d.resample(mut out)
     if !d.started { return }
+    // `resample` may hold back most of a block. Use that up first: how much is mirrored depends on what is left.
+    d.run(true, mut out)
     let end = d.input.len()
     let tail = (std.num.min(end - d.at, d.taps) + 1) / 2
     for i in 0..tail { d.input.push(d.input[end - 1 - i]) }
