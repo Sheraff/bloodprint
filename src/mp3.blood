@@ -119,19 +119,27 @@ priv fn alias_table() -> [[f32; 8]; 2] {
 
 priv const ALIAS: [[f32; 8]; 2] = alias_table()
 
-/// Outputs 9..27 of the 36-point inverse MDCT; the others mirror them.
-priv fn long_basis() -> [[f32; 18]; 18] {
-    let basis: [[f32; 18]; 18] = [[0.0; 18]; 18]
-    for i in 0..18 {
-        for k in 0..18 {
-            let angle = std.f64.PI / 72.0 * ((2 * (i + 9) + 19) * (2 * k + 1)).to_f64()
-            basis[i][k] = std.f64.cos(angle).to_f32()
-        }
+/// Cosines for the 9-point DCT-II inside the 36-point inverse MDCT: `cos(pi/18 * j * (2m + 1))`.
+priv fn dct9_basis() -> [[f32; 9]; 4] {
+    let basis: [[f32; 9]; 4] = [[0.0; 9]; 4]
+    for m in 0..4 {
+        for j in 0..9 { basis[m][j] = std.f64.cos(std.f64.PI / 18.0 * (j * (2 * m + 1)).to_f64()).to_f32() }
     }
     basis
 }
 
-/// Outputs 3..9 of the 12-point one.
+/// Post-scales for the 36-point inverse MDCT: `odd_scale[m]`, `low_scale[m]`, `high_scale[m]`.
+priv fn imdct36_scales() -> [[f32; 9]; 3] {
+    let s: [[f32; 9]; 3] = [[0.0; 9]; 3]
+    for m in 0..9 {
+        s[0][m] = (0.5 / std.f64.cos(std.f64.PI / 36.0 * (2 * m + 1).to_f64())).to_f32()
+        s[1][m] = (0.5 / std.f64.cos(std.f64.PI / 72.0 * (2 * m + 37).to_f64())).to_f32()
+        s[2][m] = (0.5 / std.f64.cos(std.f64.PI / 72.0 * (2 * (17 - m) + 37).to_f64())).to_f32()
+    }
+    s
+}
+
+/// Outputs 3..9 of the 12-point inverse MDCT.
 priv fn short_basis() -> [[f32; 6]; 6] {
     let basis: [[f32; 6]; 6] = [[0.0; 6]; 6]
     for i in 0..6 {
@@ -143,7 +151,8 @@ priv fn short_basis() -> [[f32; 6]; 6] {
     basis
 }
 
-priv const LONG_BASIS: [[f32; 18]; 18] = long_basis()
+priv const DCT9_BASIS: [[f32; 9]; 4] = dct9_basis()
+priv const IMDCT36_SCALES: [[f32; 9]; 3] = imdct36_scales()
 priv const SHORT_BASIS: [[f32; 6]; 6] = short_basis()
 
 /// Windows by block type: normal, start, short (12 long) and stop.
@@ -514,13 +523,18 @@ priv fn Mp3Decoder.decode_frame(mut d: Mp3Decoder, frame: [u8], h: FrameHeader, 
 
 /// Append a frame's main data, returning how many earlier bytes precede it.
 priv fn Mp3Decoder.append_main_data(mut d: Mp3Decoder, bytes: [u8]) -> u64 {
-    let keep = std.num.min(d.main_len, 511)
-    d.main.copy_within(0, d.main_len - keep, keep)
     let n = std.num.min(bytes.len(), 4096)
-    d.main.copy_from_slice(keep, bytes, 0, n)
-    d.main_len = keep + n
-    for i in 0..64 { d.main[d.main_len + i] = 0 }
-    keep
+    if d.main_len + n + 64 > d.main.len() {
+        let keep = std.num.min(d.main_len, 511)
+        d.main.copy_within(0, d.main_len - keep, keep)
+        d.main_len = keep
+    }
+    let had = d.main_len
+    d.main.copy_from_slice(had, bytes, 0, n)
+    d.main_len = had + n
+    let pad = d.main.slice_mut(d.main_len, d.main_len + 64)
+    for i in 0..64 { pad[i] = 0 }
+    had
 }
 
 priv fn read_side_info(side: [u8], h: FrameHeader, mut granules: [[Granule; 2]; 2], mut back: u64) -> bool {
@@ -702,13 +716,13 @@ priv fn dequantize(x: u64, sign: u64) -> f32 {
     std.f32.from_bits(POW43[x].to_bits() | ((sign >> 32).to_u32() & 0x8000_0000))
 }
 
-/// Decode the pair at the top of `word` into `lines[i]` and `lines[i + 1]`, shifting it out and
+/// Decode the pair at the top of `word` into `out[i]` and `out[i + 1]`, shifting it out and
 /// returning its length. Values in music are unpredictable, so the only branches that depend on them
 /// are for codes longer than ten bits.
 @inline(always)
 @overflow(wrap)
-priv fn read_pair(mut word: u64, root: u64, linbits: u64, mut lines: [f32], i: u64) -> u64 {
-    let entry = HUFFMAN.entries[root + (word >> (64 - HUFFMAN_ROOT))]
+priv fn read_pair(mut word: u64, root_tbl: [u32], linbits: u64, mut out: [f32], i: u64) -> u64 {
+    let entry = root_tbl[word >> (64 - HUFFMAN_ROOT)]
     if entry >= HUFFMAN_NODE {
         let second = (word >> (64 - HUFFMAN_ROOT - HUFFMAN_SECOND)) & ((1u64 << HUFFMAN_SECOND) - 1)
         entry = HUFFMAN.entries[(entry ^ HUFFMAN_NODE).to_u64() + second]
@@ -728,38 +742,39 @@ priv fn read_pair(mut word: u64, root: u64, linbits: u64, mut lines: [f32], i: u
         x += (rest >> 1) >> (63 - more)
         rest = rest << more
     }
-    lines[i] = dequantize(x, rest)
+    out[i] = dequantize(x, rest)
     rest = rest << (if x != 0 { 1 } else { 0 })
     if linbits > 0 {
         let more = if y == 15 { linbits } else { 0 }
         y += (rest >> 1) >> (63 - more)
         rest = rest << more
     }
-    lines[i + 1] = dequantize(y, rest)
+    out[i + 1] = dequantize(y, rest)
     length
 }
 
-/// Read `lines[from..until]` as Huffman coded pairs, stopping early if the granule's bits run out.
-/// Returns where it stopped. `at_once` pairs of this table always fit in the 57 bits that one load
-/// guarantees; loading is most of the latency from one pair to the next.
+/// Read `out[..]` (even length) as Huffman coded pairs, stopping early if the granule's bits run
+/// out. Returns how many values were written. `at_once` pairs of this table always fit in one
+/// 57-bit load.
 @inline(always)
 @overflow(wrap)
 priv fn read_pairs(
-    main: [u8], mut pos: u64, end: u64, root: u64, linbits: u64, at_once: u64,
-    mut lines: [f32], from: u64, until: u64,
+    main: [u8], mut pos: u64, end: u64, root: u64, linbits: u64, at_once: u64, mut out: [f32],
 ) -> u64 {
-    let i = from
+    let root_tbl = HUFFMAN.entries[root..root + (1u64 << HUFFMAN_ROOT)]
+    let n = out.len()
+    let i = 0u64
     let at = pos
-    while i + at_once * 2 <= until && at + 57 <= end {
+    while i + at_once * 2 <= n && at + 57 <= end {
         let word = peek(main, at)
         for _ in 0..at_once {
-            at += read_pair(mut word, root, linbits, mut lines, i)
+            at += read_pair(mut word, root_tbl, linbits, mut out, i)
             i += 2
         }
     }
-    while i < until && at < end {
+    while i + 2 <= n && at < end {
         let word = peek(main, at)
-        at += read_pair(mut word, root, linbits, mut lines, i)
+        at += read_pair(mut word, root_tbl, linbits, mut out, i)
         i += 2
     }
     pos = at
@@ -818,19 +833,21 @@ priv fn read_lines(
             }
             continue
         }
+        if i >= until { continue }
         let linbits = PAIR_LINBITS[select].to_u64()
         let root = HUFFMAN.roots[table].to_u64()
         // Each arm is compiled for its constants.
         let longest = HUFFMAN_LONGEST[table].to_u64() + 2 + 2 * linbits
-        i = if longest <= 14 {
-            read_pairs(main, mut pos, end, root, 0, 4, mut lines, i, until)
+        let written = if longest <= 14 {
+            read_pairs(main, mut pos, end, root, 0, 4, mut lines[i..until])
         } else if linbits == 0 {
-            read_pairs(main, mut pos, end, root, 0, 2, mut lines, i, until)
+            read_pairs(main, mut pos, end, root, 0, 2, mut lines[i..until])
         } else if longest <= 28 {
-            read_pairs(main, mut pos, end, root, linbits, 2, mut lines, i, until)
+            read_pairs(main, mut pos, end, root, linbits, 2, mut lines[i..until])
         } else {
-            read_pairs(main, mut pos, end, root, linbits, 1, mut lines, i, until)
+            read_pairs(main, mut pos, end, root, linbits, 1, mut lines[i..until])
         }
+        i += written
         if i < until { break }
     }
     // Four lines of -1, 0 or 1 at a time until the granule's bits run out.
@@ -965,6 +982,37 @@ priv fn Mp3Decoder.shape_lines(mut d: Mp3Decoder, g: Granule, rate_index: u64) {
     }
 }
 
+/// 9-point DCT-II across eight subbands at once: `sum_{j=0}^{8} a[j] * cos(pi/18 * j * (2m + 1))`.
+@inline(always)
+@overflow(wrap)
+priv fn dct9(a: [simd<f32, 8>; 9]) -> [simd<f32, 8>; 9] {
+    let zero = std.simd.f32x8.splat(0.0)
+    let out: [simd<f32, 8>; 9] = [zero; 9]
+    out[4] = (a[0] - a[2]) + (a[4] - a[6]) + a[8]
+    for m in 0..4 {
+        let e = std.simd.f32x8.fma(
+            a[8], std.simd.f32x8.splat(DCT9_BASIS[m][8]),
+            std.simd.f32x8.fma(
+                a[6], std.simd.f32x8.splat(DCT9_BASIS[m][6]),
+                std.simd.f32x8.fma(
+                    a[4], std.simd.f32x8.splat(DCT9_BASIS[m][4]),
+                    std.simd.f32x8.fma(a[2], std.simd.f32x8.splat(DCT9_BASIS[m][2]), a[0]),
+                ),
+            ),
+        )
+        let o = std.simd.f32x8.fma(
+            a[7], std.simd.f32x8.splat(DCT9_BASIS[m][7]),
+            std.simd.f32x8.fma(
+                a[5], std.simd.f32x8.splat(DCT9_BASIS[m][5]),
+                std.simd.f32x8.fma(a[3], std.simd.f32x8.splat(DCT9_BASIS[m][3]), a[1] * std.simd.f32x8.splat(DCT9_BASIS[m][1])),
+            ),
+        )
+        out[m] = e + o
+        out[8 - m] = e - o
+    }
+    out
+}
+
 /// The windowed inverse MDCT of eight subbands at once.
 @inline(always)
 @overflow(wrap)
@@ -973,10 +1021,25 @@ priv fn imdct(x: [simd<f32, 8>; 18], block_type: u64) -> [simd<f32, 8>; 36] {
     let y: [simd<f32, 8>; 36] = [zero; 36]
     let window = WINDOWS[block_type]
     if block_type != 2 {
-        for i in 0..18 {
-            let sum = zero
-            for k in 0..18 { sum = std.simd.f32x8.fma(x[k], std.simd.f32x8.splat(LONG_BASIS[i][k]), sum) }
-            y[i + 9] = sum
+        // Decompose the 18-point DCT-IV into two 9-point DCT-IIs via Lee's recurrence.
+        let ce: [simd<f32, 8>; 9] = [
+            x[0], x[2] + x[1], x[4] + x[3], x[6] + x[5], x[8] + x[7],
+            x[10] + x[9], x[12] + x[11], x[14] + x[13], x[16] + x[15],
+        ]
+        let co: [simd<f32, 8>; 9] = [
+            -(x[1] + x[0]), -(x[3] + x[2]), -(x[5] + x[4]), -(x[7] + x[6]), -(x[9] + x[8]),
+            -(x[11] + x[10]), -(x[13] + x[12]), -(x[15] + x[14]), -(x[17] + x[16]),
+        ]
+        let d: [simd<f32, 8>; 9] = [
+            co[0], co[1] + co[0], co[2] + co[1], co[3] + co[2], co[4] + co[3],
+            co[5] + co[4], co[6] + co[5], co[7] + co[6], co[8] + co[7],
+        ]
+        let even = dct9(ce)
+        let odd_scaled = dct9(d)
+        for m in 0..9 {
+            let odd = odd_scaled[m] * std.simd.f32x8.splat(IMDCT36_SCALES[0][m])
+            y[m + 9] = (even[m] + odd) * std.simd.f32x8.splat(IMDCT36_SCALES[1][m])
+            y[26 - m] = (even[m] - odd) * std.simd.f32x8.splat(IMDCT36_SCALES[2][m])
         }
         for i in 0..9 {
             y[i] = -y[17 - i]
