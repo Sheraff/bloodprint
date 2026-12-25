@@ -417,7 +417,8 @@ priv fn read_rice_group(data: [u8], mut pos: u64, k: u64, group: u64, mut run: [
                 let quotient = (word | 1).leading_zeros()
                 let adv = quotient + step
                 let rem = ((word << quotient) << 1) >> rem_shift
-                word = word << adv
+                // The fixed shift can run while the processor counts the leading zeros.
+                word = (word << step) << quotient
                 used += adv
                 vals[j] = unfold((quotient << k) | rem)
             }
