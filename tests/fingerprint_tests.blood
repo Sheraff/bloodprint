@@ -28,6 +28,12 @@ test "stereo becomes upstream's mono" {
     }
 }
 
+test "stereo mixing widens before adding and rounds toward zero" {
+    let stereo: Vec<i16> = [-32768, -32768, 32767, 32767, -32768, 32767, -2, -1, 1, 2]
+    let mono: Vec<i16> = [-32768, 32767, 0, -1, 1]
+    for chunk in [3u64, 10] { assert mix(stereo, 2, 11025, 11025, chunk)? == mono }
+}
+
 test "resampling to 11025 Hz is bit-exact with upstream" {
     provide { std.sys.Host } {
         let want = load_audio("test_mono_11025.raw")?
