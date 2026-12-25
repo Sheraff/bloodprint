@@ -335,7 +335,10 @@ fn dot(x: [f32], h: [f32]) -> f32 {
         a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(h, i), a)
         i += 8
     }
-    ((a + b) + (c + d)).reduce_add()
+    let v = (a + b) + (c + d)
+    let lo = std.simd.f32x4.from_array([v.lane(0), v.lane(1), v.lane(2), v.lane(3)])
+        + std.simd.f32x4.from_array([v.lane(4), v.lane(5), v.lane(6), v.lane(7)])
+    (lo.lane(0) + lo.lane(2)) + (lo.lane(1) + lo.lane(3))
 }
 
 priv const QUARTER_OUTPUT: u64 = 128
@@ -405,21 +408,23 @@ pub fn Downsampler.resample(mut d: Downsampler, mut out: Vec<i16>) {
         d.at = d.taps - (d.taps - 1) / 2
         d.started = true
     }
-    d.run(mut out)
+    d.run(false, mut out)
 }
 
 /// Emit what is left, mirroring the end of the signal.
 pub fn Downsampler.finish(mut d: Downsampler, mut out: Vec<i16>) {
     d.resample(mut out)
     if !d.started { return }
+    // `resample` may hold back most of a block. Use that up first: how much is mirrored depends on what is left.
+    d.run(true, mut out)
     let end = d.input.len()
     let tail = (std.num.min(end - d.at, d.taps) + 1) / 2
     for i in 0..tail { d.input.push(d.input[end - 1 - i]) }
-    d.run(mut out)
+    d.run(true, mut out)
 }
 
 @overflow(wrap)
-priv fn Downsampler.run(mut d: Downsampler, mut out: Vec<i16>) {
+priv fn Downsampler.run(mut d: Downsampler, final: bool, mut out: Vec<i16>) {
     // The filter may be padded past its last tap; give the padding samples to read.
     let end = d.input.len()
     let pad = d.stride - d.taps
@@ -428,10 +433,17 @@ priv fn Downsampler.run(mut d: Downsampler, mut out: Vec<i16>) {
     let bank: [f32] = d.bank
     let at = d.at
     if d.whole == 4 && d.part == 0 && d.phases == 1 && d.taps == 80 {
-        // CD audio.
+        // CD audio. Wait for another full block before finishing, so the tail does not fall through to `dot`.
         while at + QUARTER_INPUT <= end {
             append_pcm16(quarter(input[at..at + QUARTER_INPUT], bank[0..80]), mut out)
             at += 4 * QUARTER_OUTPUT
+        }
+        if !final {
+            d.input.truncate(end)
+            let used = std.num.min(at, end)
+            cut(mut d.input, 0, used)
+            d.at = at - used
+            return
         }
     }
     let (taps, stride, phases, part, den) = (d.taps, d.stride, d.phases, d.part, d.den)
@@ -442,30 +454,46 @@ priv fn Downsampler.run(mut d: Downsampler, mut out: Vec<i16>) {
     let frac = d.frac
     let block: [f32; 128] = [0.0; 128]
     let filled = 0u64
-    while at + taps <= end {
-        let x = input[at..at + stride]
-        let row = phase * stride
-        let value = dot(x, bank[row..row + stride])
-        if part != 0 {
+    if part == 0 {
+        while at + taps <= end {
+            let row = phase * stride
+            block[filled] = dot(input[at..at + stride], bank[row..row + stride])
+            filled += 1
+            if filled == 128 {
+                append_pcm16(block, mut out)
+                filled = 0
+            }
+            at += skip
+            phase += turn
+            if phase >= phases {
+                phase -= phases
+                at += 1
+            }
+        }
+    } else {
+        let inv_den = 1.0f32 / den.to_f32()
+        while at + taps <= end {
+            let x = input[at..at + stride]
+            let row = phase * stride
+            let value = dot(x, bank[row..row + stride])
             let next = dot(x, bank[row + stride..row + 2 * stride])
-            value += (next - value) * (frac.to_f32() / den.to_f32())
-        }
-        block[filled] = value
-        filled += 1
-        if filled == 128 {
-            append_pcm16(block, mut out)
-            filled = 0
-        }
-        at += skip
-        phase += turn
-        frac += part
-        if frac >= den {
-            frac -= den
-            phase += 1
-        }
-        if phase >= phases {
-            phase -= phases
-            at += 1
+            block[filled] = value + (next - value) * (frac.to_f32() * inv_den)
+            filled += 1
+            if filled == 128 {
+                append_pcm16(block, mut out)
+                filled = 0
+            }
+            at += skip
+            phase += turn
+            frac += part
+            if frac >= den {
+                frac -= den
+                phase += 1
+            }
+            if phase >= phases {
+                phase -= phases
+                at += 1
+            }
         }
     }
     append_pcm16(block[0..filled], mut out)

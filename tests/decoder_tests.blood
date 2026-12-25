@@ -93,6 +93,29 @@ test "both routes from MP3 to 11025 Hz agree" {
     }
 }
 
+test "44.1 kHz audio resamples to a quarter of its length, however it is split" {
+    for count in 20000u64..20004 {
+        let samples = [((i * 7919) % 2001).to_f32() / 1000.0 - 1.0 for i in 0..count]
+        let whole: Vec<i16> = []
+        for chunk in [count, 4096, 441] {
+            let resampler = Downsampler.new(44100, SAMPLE_RATE)
+            let out: Vec<i16> = []
+            let at = 0u64
+            while at < count {
+                let end = std.num.min(at + chunk, count)
+                for x in samples[at..end] { resampler.input.push(x) }
+                resampler.resample(mut out)
+                at = end
+            }
+            resampler.finish(mut out)
+            // Rounded to the nearest, as `fpcalc` does. One sample more can add an item to the fingerprint.
+            assert out.len() == (count + 2) / 4
+            if chunk == count { whole = out.clone() }
+            assert out == whole
+        }
+    }
+}
+
 test "MP3 metadata gives the exact length" {
     provide { std.sys.Host } {
         let data = load("test_joint_stereo.mp3")?
