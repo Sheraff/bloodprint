@@ -58,6 +58,17 @@ test "unrelated and empty fingerprints do not match" {
     assert find_matches(noise(1, 1), noise(1, 1)).len() == 0
 }
 
+test "repeated items vote only across fingerprints and the last tied shift wins" {
+    let a: [u32; 5] = [0, 0, 0, 0, 0]
+    let b: [u32; 2] = [0, 0]
+    let matches = find_matches(a, b)
+    assert matches.len() == 1
+    assert matches[0].first == 3 && matches[0].second == 0 && matches[0].items == 2
+    let other: [u32; 2] = [0xfff0_0000, 0xfff0_0000]
+    assert find_matches(a, other).is_empty()
+    assert find_matches(other, a).is_empty()
+}
+
 test "item times follow the algorithm's hop" {
     assert item_time(.Test2, 0) == 0.0
     assert (item_time(.Test2, 100) - 12.380952).abs() < 0.001

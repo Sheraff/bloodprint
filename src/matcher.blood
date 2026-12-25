@@ -98,12 +98,11 @@ priv fn best_alignment(first: [u32], second: [u32]) -> Option<u64> {
     while start < entries.len() {
         let end = start
         while end < entries.len() && (entries[end] & high) == (entries[start] & high) { end += 1 }
-        for a in entries[start..end] {
-            if (a & FROM_SECOND) != 0 { break }
-            for b in entries[start..end] {
-                if (b & FROM_SECOND) != 0 {
-                    votes[(a & OFFSET_MASK).to_u64() + second.len() - (b & OFFSET_MASK).to_u64()] += 1
-                }
+        let split = start
+        while split < end && (entries[split] & FROM_SECOND) == 0 { split += 1 }
+        for a in entries[start..split] {
+            for b in entries[split..end] {
+                votes[(a & OFFSET_MASK).to_u64() + second.len() - (b & OFFSET_MASK).to_u64()] += 1
             }
         }
         start = end
