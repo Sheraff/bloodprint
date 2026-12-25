@@ -15,13 +15,12 @@ Fingerprinting one track (the first 120 seconds, `fpcalc`'s default), compared w
 
 | Format | Files | Bloodprint | fpcalc 1.6.2 | |
 |---|---|---|---|---|
-| MP3, 320 kbit/s | 10 | 16.6 ms | 87.7 ms | 5.3× |
-| MP3, VBR | 5 | 13.8 ms | 75.8 ms | 5.5× |
-| FLAC | 13 | 32.5 ms | 96.1 ms | 3.0× |
-| AAC, 192 kbit/s | 7 | 23.2 ms | 59.0 ms | 2.5× |
-| AAC, 256 kbit/s | 6 | 23.0 ms | 63.7 ms | 2.8× |
-| Ogg Vorbis | 15 | 22.4 ms | 60.2 ms | 2.7× |
-| Already decoded, 11025 Hz mono | 1 | 3.9 ms | 8.3 ms | 2.1× |
+| MP3, 320 kbit/s | 10 | 15.6 ms | 88.6 ms | 5.7× |
+| MP3, VBR | 5 | 13.0 ms | 77.8 ms | 6.0× |
+| FLAC | 13 | 29.0 ms | 93.6 ms | 3.2× |
+| AAC, 192 kbit/s | 13 | 21.9 ms | 60.4 ms | 2.8× |
+| Ogg Vorbis | 15 | 18.9 ms | 60.8 ms | 3.2× |
+| Already decoded, 11025 Hz mono | 1 | 3.4 ms | 8.0 ms | 2.3× |
 
 `fpcalc` spends nine tenths of its time decoding audio, most of which the fingerprint then ignores: it only
 looks at frequencies up to 3520 Hz, in mono. Bloodprint's decoders produce just that.
@@ -40,9 +39,9 @@ Other formats go through a helper (see below) and take as long as the helper doe
 
 | | Bloodprint | fpcalc 1.6.2 |
 |---|---|---|
-| Binary, Linux x86-64 | 1.4 MB, needs glibc | 5.4 MB, static |
-| Binary, Linux arm64 | 1.4 MB, needs glibc | 2.8 MB |
-| Memory it allocates | 0.7 to 1.2 MB | 1.5 to 5 MB |
+| Binary, Linux x86-64 | 1.1 MB, needs glibc | 5.4 MB, static |
+| Binary, Linux arm64 | 1.0 MB, needs glibc | 2.8 MB |
+| Memory it allocates | 0.4 to 1.2 MB | 1.5 to 5 MB |
 | Peak resident memory | 4 to 26 MB | 4 to 9 MB |
 
 The peak can be higher because the input file is mapped into memory instead of read through a buffer. Those pages belong
