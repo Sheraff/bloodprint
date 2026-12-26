@@ -50,7 +50,7 @@ priv fn cut<T: std.Copy>(mut v: Vec<T>, from: u64, to: u64) {
 
 /// Copy all of `items` to the end of `v` in one go.
 @inline
-fn append_slice<T: std.Copy>(mut v: Vec<T>, items: [T]) {
+priv fn append_slice<T: std.Copy>(mut v: Vec<T>, items: [T]) {
     v.items.reserve(items.len())
     v.items.copy_from_slice(v.len(), items, 0, items.len())
 }
@@ -58,13 +58,13 @@ fn append_slice<T: std.Copy>(mut v: Vec<T>, items: [T]) {
 /// These work on whole slices so that the compiler checks the bounds once and vectorizes the rest, which it does
 /// not do for elements of a `Vec` in a struct.
 @inline
-fn clear(mut x: [f32]) { for i in 0..x.len() { x[i] = 0.0 } }
+priv fn clear(mut x: [f32]) { for i in 0..x.len() { x[i] = 0.0 } }
 
 @inline
-fn scale_by(mut x: [f32], factor: f32) { for i in 0..x.len() { x[i] = x[i] * factor } }
+priv fn scale_by(mut x: [f32], factor: f32) { for i in 0..x.len() { x[i] = x[i] * factor } }
 
 @inline
-fn add_to(mut x: [f32], y: [f32]) {
+priv fn add_to(mut x: [f32], y: [f32]) {
     let y = y[0..x.len()]
     for i in 0..x.len() { x[i] = x[i] + y[i] }
 }
@@ -72,7 +72,7 @@ fn add_to(mut x: [f32], y: [f32]) {
 /// `x = (x + y) / 2`
 @inline
 @overflow(wrap)
-fn average_with(mut x: [f32], y: [f32]) {
+priv fn average_with(mut x: [f32], y: [f32]) {
     let y = y[0..x.len()]
     for i in 0..x.len() { x[i] = (x[i] + y[i]) * 0.5 }
 }
@@ -81,12 +81,12 @@ priv const BLOCK: u64 = 32768
 priv const PHASES_16: i64 = 256
 
 /// Downmixes interleaved 16-bit audio to mono and resamples it with 16-bit filters.
-struct Mixer {
-    channels: u64
+pub struct Mixer {
+    priv channels: u64
     /// Samples of a frame the caller split across two calls.
-    partial: Vec<i16>
-    block: Vec<i16>
-    filter: Filter16
+    priv partial: Vec<i16>
+    priv block: Vec<i16>
+    priv filter: Filter16
 }
 
 priv struct Filter16 {
@@ -101,7 +101,7 @@ priv struct Filter16 {
     frac: i64
 }
 
-fn Mixer.new(rate: u64, channels: u64, out_rate: u64) -> Mixer fails { FormatError } {
+pub fn Mixer.new(rate: u64, channels: u64, out_rate: u64) -> Mixer fails { FormatError } {
     if channels == 0 { fail .NoChannels }
     if rate <= 1000 { fail .RateTooLow }
     Mixer { channels, partial: [], block: Vec.with_capacity<i16>(BLOCK), filter: Filter16.new(rate, out_rate) }
@@ -190,7 +190,7 @@ priv fn Filter16.run(mut f: Filter16, src: [i16], mut out: Vec<i16>) -> u64 {
     consumed
 }
 
-fn Mixer.push(mut m: Mixer, samples: [i16], mut out: Vec<i16>) {
+pub fn Mixer.push(mut m: Mixer, samples: [i16], mut out: Vec<i16>) {
     let rest = samples
     if m.partial.len() > 0 {
         let take = std.num.min(m.channels - m.partial.len(), rest.len())
@@ -246,7 +246,7 @@ priv fn mix_stereo(samples: [i16], mut out: Vec<i16>) {
     }
 }
 
-fn Mixer.flush(mut m: Mixer, mut out: Vec<i16>) {
+pub fn Mixer.flush(mut m: Mixer, mut out: Vec<i16>) {
     if m.block.len() == 0 { return }
     if m.filter.taps == 0 {
         out.append_copy(m.block)
@@ -280,7 +280,7 @@ pub struct Downsampler {
 
 /// Whether audio really comes at this rate. The filter grows with it, so a corrupt header must not get to
 /// choose one with millions of taps.
-fn plausible_rate(rate: u64) -> bool { rate > 1000 && rate <= 768000 }
+priv fn plausible_rate(rate: u64) -> bool { rate > 1000 && rate <= 768000 }
 
 pub fn Downsampler.new(rate: u64, out_rate: u64) -> Downsampler {
     let d = Downsampler {
@@ -316,7 +316,7 @@ pub fn Downsampler.new(rate: u64, out_rate: u64) -> Downsampler {
 /// The inner product of `h` with the start of `x`; `h.len()` is a multiple of eight.
 @inline(always)
 @overflow(wrap)
-fn dot(x: [f32], h: [f32]) -> f32 {
+priv fn dot(x: [f32], h: [f32]) -> f32 {
     let n = h.len()
     assert x.len() >= n
     let a = std.simd.f32x8.splat(0.0)

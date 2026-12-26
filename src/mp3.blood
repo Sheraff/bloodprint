@@ -267,7 +267,7 @@ pub struct Mp3Decoder {
 }
 
 /// The total size of any ID3v2 tags at the start.
-fn id3v2_size(data: [u8]) -> u64 {
+priv fn id3v2_size(data: [u8]) -> u64 {
     let at = 0u64
     while at + 10 <= data.len() && data[at] == 'I' && data[at + 1] == 'D' && data[at + 2] == '3' {
         let size = 0u64
@@ -1169,7 +1169,7 @@ priv fn window_slot(ring: [f32], mut audio: [f32]) {
 }
 
 /// The 512 samples that the filter bank makes of a single 1.0 in `band`.
-fn impulse_response(band: u64, mut response: [f32]) {
+priv fn impulse_response(band: u64, mut response: [f32]) {
     let ring = std.Vec.filled(32 * 64, 0.0f32)
     let bands: [f32; 32] = [0.0; 32]
     bands[band] = 1.0

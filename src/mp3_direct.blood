@@ -8,23 +8,23 @@
 /// route, and so replaces some 220 vector operations per slot by about 100.
 namespace bloodprint
 
-const DIRECT_RATE: u64 = 44100
-const DIRECT_BANDS: u64 = 6
+priv const DIRECT_RATE: u64 = 44100
+priv const DIRECT_BANDS: u64 = 6
 priv const DIRECT_TAPS: u64 = 16
 priv const HISTORY: u64 = 512
 
-struct DirectFilter {
+pub struct DirectFilter {
     /// `weights[t * DIRECT_BANDS + band]`: what the subband sample `t` slots back adds to the outputs.
-    weights: Vec<simd<f32, 8>>
+    priv weights: Vec<simd<f32, 8>>
     /// Slots of `DIRECT_BANDS` subband samples, oldest first; `len` of them are filled.
-    history: Vec<f32>
-    len: u64
+    priv history: Vec<f32>
+    priv len: u64
     /// 144 zeros, to extend outputs with.
-    blank: Vec<f32>
+    priv blank: Vec<f32>
 }
 
 /// `phase` is which sample of every four the resampler keeps.
-fn DirectFilter.new(phase: u64) -> DirectFilter {
+pub fn DirectFilter.new(phase: u64) -> DirectFilter {
     let resampler = Downsampler.new(DIRECT_RATE, SAMPLE_RATE)
     let taps = resampler.taps
     let before = (taps - 1) / 2
@@ -48,7 +48,7 @@ fn DirectFilter.new(phase: u64) -> DirectFilter {
 
 /// Turn eighteen slots of `width` subband samples into 144 samples appended to `out`.
 @overflow(wrap)
-fn DirectFilter.push(mut f: DirectFilter, subbands: [f32], width: u64, mut out: Vec<f32>) {
+pub fn DirectFilter.push(mut f: DirectFilter, subbands: [f32], width: u64, mut out: Vec<f32>) {
     if f.len + 18 > HISTORY {
         let keep = DIRECT_TAPS * DIRECT_BANDS
         f.history.copy_within(0, f.len * DIRECT_BANDS - keep, keep)

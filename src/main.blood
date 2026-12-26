@@ -285,7 +285,7 @@ priv fn Session.report(s: Session, o: Options) -> f64 needs { std.sys.Stdio } fa
 }
 
 /// What the native decoders have in common.
-trait Source {
+priv trait Source {
     fn source_rate(d: Self) -> u64
     fn source_ms(d: Self) -> Option<u64>
     fn pull(mut d: Self, data: [u8], mut out: Vec<f32>) -> bool

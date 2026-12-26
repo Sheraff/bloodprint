@@ -113,14 +113,14 @@ priv const SPECTRAL_LENGTHS: [u8; 1241] = [
 priv const SPECTRAL_SIZES: [u64; 11] = [81, 81, 81, 81, 81, 81, 64, 64, 169, 169, 289]
 
 /// How many values one code stands for, and how many different magnitudes each has.
-const SPECTRAL_DIMENSIONS: [u64; 11] = [4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2]
+priv const SPECTRAL_DIMENSIONS: [u64; 11] = [4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2]
 priv const SPECTRAL_RANGES: [u64; 11] = [3, 3, 3, 3, 9, 9, 8, 8, 13, 13, 17]
 /// Codebooks 1, 2, 5 and 6 include signs; these are the values of their digit zero.
 priv const SPECTRAL_LOWEST: [f64; 11] = [-1.0, -1.0, 0.0, 0.0, -4.0, -4.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
-const SPECTRAL_NODE: u32 = 0x8000_0000
+priv const SPECTRAL_NODE: u32 = 0x8000_0000
 
-struct SpectralTables {
+priv struct SpectralTables {
     /// Two levels of ten and six bits (the longest spectral code is 16 bits). A node is `SPECTRAL_NODE`
     /// plus the index of its child table. A leaf holds the index into `values` in bits 0..12, the length
     /// from bit 12, that plus sign bits from bit 18, and the number of escaped values from bit 24.
@@ -177,7 +177,7 @@ priv fn spectral_tables() -> SpectralTables {
     SpectralTables { entries, roots, values }
 }
 
-const SPECTRAL: SpectralTables = spectral_tables()
+priv const SPECTRAL: SpectralTables = spectral_tables()
 
 priv const SCALE_CODES: [u32; 121] = [
     262120, 262118, 262119, 262117, 524277, 524273, 524269, 524278, 524270, 524271, 524272, 524284, 524285,
@@ -222,19 +222,19 @@ priv fn scale_table() -> [u32; 4096] {
     entries
 }
 
-const SCALES: [u32; 4096] = scale_table()
+priv const SCALES: [u32; 4096] = scale_table()
 
 /// Sampling rates by index.
-const AAC_RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+priv const AAC_RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
 
 /// By sampling rate index: the number of scale factor bands, and how many of them noise shaping may touch.
-const LONG_BAND_COUNTS: [u64; 12] = [41, 41, 47, 49, 49, 51, 47, 47, 43, 43, 43, 40]
-const SHORT_BAND_COUNTS: [u64; 12] = [12, 12, 12, 14, 14, 14, 15, 15, 15, 15, 15, 15]
-const LONG_SHAPED_BANDS: [u64; 12] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39]
-const SHORT_SHAPED_BANDS: [u64; 12] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+priv const LONG_BAND_COUNTS: [u64; 12] = [41, 41, 47, 49, 49, 51, 47, 47, 43, 43, 43, 40]
+priv const SHORT_BAND_COUNTS: [u64; 12] = [12, 12, 12, 14, 14, 14, 15, 15, 15, 15, 15, 15]
+priv const LONG_SHAPED_BANDS: [u64; 12] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39]
+priv const SHORT_SHAPED_BANDS: [u64; 12] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14]
 
 /// Where the scale factor bands of long blocks start; the last edge repeats.
-const LONG_BAND_EDGES: [[u16; 52]; 12] = [
+priv const LONG_BAND_EDGES: [[u16; 52]; 12] = [
     [
         0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144,
         156, 172, 188, 212, 240, 276, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1024,
@@ -298,7 +298,7 @@ const LONG_BAND_EDGES: [[u16; 52]; 12] = [
 ]
 
 /// The same for short blocks.
-const SHORT_BAND_EDGES: [[u16; 16]; 12] = [
+priv const SHORT_BAND_EDGES: [[u16; 16]; 12] = [
     [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128, 128, 128, 128],
     [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128, 128, 128, 128],
     [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128, 128, 128, 128],
@@ -314,7 +314,7 @@ const SHORT_BAND_EDGES: [[u16; 16]; 12] = [
 ]
 
 /// Noise shaping coefficients by resolution, and by whether the top bit was left out.
-const SHAPING: [[f32; 16]; 4] = [
+priv const SHAPING: [[f32; 16]; 4] = [
     [0.00000000, -0.43388373, -0.78183150, -0.97492790, 0.98480773, 0.86602539, 0.64278758, 0.34202015, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000],
     [0.00000000, -0.20791170, -0.40673664, -0.58778524, -0.74314481, -0.86602539, -0.95105654, -0.99452192, 0.99573416, 0.96182561, 0.89516330, 0.79801720, 0.67369562, 0.52643216, 0.36124167, 0.18374951],
     [0.00000000, -0.43388373, 0.64278758, 0.34202015, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000],

@@ -3,20 +3,20 @@ namespace bloodprint
 
 /// No honest file is longer, in samples or other units of its header. Below this, converting to milliseconds cannot
 /// overflow.
-const LONGEST: u64 = 1u64 << 40
+priv const LONGEST: u64 = 1u64 << 40
 
-struct OggReader {
+pub struct OggReader {
     /// The stream to follow; pages of others are skipped.
-    serial: u32
+    priv serial: u32
     /// The next page, and what is left of the current one.
-    page: u64
-    segment: u64
-    segments: Range
-    body: u64
+    priv page: u64
+    priv segment: u64
+    priv segments: Range
+    priv body: u64
 }
 
 @derive(Copy)
-struct OggPage {
+priv struct OggPage {
     /// 2 for the first page of a stream, 4 for the last.
     flags: u8
     /// The number of samples that end on this page, or all ones.
@@ -28,7 +28,7 @@ struct OggPage {
 }
 
 /// The page at `at`, if all of it is there.
-fn ogg_page(data: [u8], at: u64) -> Option<OggPage> {
+priv fn ogg_page(data: [u8], at: u64) -> Option<OggPage> {
     if at + 27 > data.len() || std.bytes.load_u32_be(data, at) != 0x4f676753 || data[at + 4] != 0 { return .None }
     let count = data[at + 26].to_u64()
     let body = at + 27 + count
@@ -46,7 +46,7 @@ fn ogg_page(data: [u8], at: u64) -> Option<OggPage> {
     })
 }
 
-fn OggReader.new(serial: u32, at: u64) -> OggReader {
+pub fn OggReader.new(serial: u32, at: u64) -> OggReader {
     OggReader { serial, page: at, segment: 0, segments: Range { from: 0, to: 0 }, body: 0 }
 }
 
@@ -68,7 +68,7 @@ priv fn OggReader.turn_page(mut r: OggReader, data: [u8]) -> bool {
 }
 
 /// Copy the next packet to `packet`. `false` at the end.
-fn OggReader.next(mut r: OggReader, data: [u8], mut packet: Vec<u8>) -> bool {
+pub fn OggReader.next(mut r: OggReader, data: [u8], mut packet: Vec<u8>) -> bool {
     packet.clear()
     loop {
         if r.segment >= r.segments.to {
@@ -87,7 +87,7 @@ fn OggReader.next(mut r: OggReader, data: [u8], mut packet: Vec<u8>) -> bool {
 
 /// The granule position at the end of the stream `serial`, and whether it is marked as its end. `None` if the file does not
 /// end with that stream.
-fn ogg_length(data: [u8], serial: u32) -> Option<(u64, bool)> {
+priv fn ogg_length(data: [u8], serial: u32) -> Option<(u64, bool)> {
     // The largest page has 65,307 bytes.
     let at = if data.len() > 65307 { data.len() - 65307 } else { 0 }
     let last: Option<(u64, bool)> = .None

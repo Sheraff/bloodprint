@@ -202,8 +202,11 @@ test "BoxFilter and GaussianFilter" {
 
 test "FFmpegAudioReader: the channel layout changes mid-stream" {
     provide { std.sys.Host } {
-        // The only test that needs ffmpeg; it checks the fallback, not a native decoder.
-        if std.sys.which("ffmpeg", .BinaryOnly) is .None { return }
+        // This checks the fallback, not a native decoder.
+        if std.sys.which("ffmpeg", .BinaryOnly) is .None {
+            std.test.skip("needs ffmpeg in PATH")
+            return
+        }
         let stream = FfmpegStream.open("tests/data/test_51_stereo_switch.ac3", InputHints { format: "", rate: 0, channels: 0 })?
         defer stream.close()
         let audio: Vec<i16> = []

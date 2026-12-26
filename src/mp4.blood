@@ -1,30 +1,30 @@
 /// Just enough of the MP4 container to walk through the packets of its first AAC track.
 namespace bloodprint
 
-struct Mp4Track {
+pub struct Mp4Track {
     /// The decoder's configuration (an AudioSpecificConfig).
-    config: Vec<u8>
+    priv config: Vec<u8>
     /// Samples to drop from the start.
-    skip: u64
+    priv skip: u64
     /// Packets to play; an edit list can end the track early.
-    packets: u64
-    duration_ms: u64
+    priv packets: u64
+    priv duration_ms: u64
     /// Bodies of the tables that locate packets: sizes, chunk lengths, and chunk offsets.
-    sizes: Range
-    fixed_size: u64
-    runs: Range
-    offsets: Range
-    wide_offsets: bool
+    priv sizes: Range
+    priv fixed_size: u64
+    priv runs: Range
+    priv offsets: Range
+    priv wide_offsets: bool
     /// The next packet, and where in the tables it is.
-    packet: u64 = 0
-    chunk: u64 = 0
-    run: u64 = 0
-    left_in_chunk: u64 = 0
-    at: u64 = 0
+    priv packet: u64 = 0
+    priv chunk: u64 = 0
+    priv run: u64 = 0
+    priv left_in_chunk: u64 = 0
+    priv at: u64 = 0
 }
 
 @derive(Copy)
-struct Range { from: u64, to: u64 }
+priv struct Range { from: u64, to: u64 }
 
 priv fn Range.len(r: Range) -> u64 { r.to - r.from }
 
@@ -68,7 +68,7 @@ priv fn read_times(data: [u8], r: Range) -> Option<(u64, u64)> {
 }
 
 /// `None` for anything unusual: fragments, other codecs, or edits other than cutting the ends.
-fn Mp4Track.open(data: [u8]) -> Option<Mp4Track> {
+pub fn Mp4Track.open(data: [u8]) -> Option<Mp4Track> {
     if data.len() < 16 || std.bytes.load_u32_be(data, 4) != box_name("ftyp") { return .None }
     let all = Range { from: 0, to: data.len() }
     let .Some(movie) = find_box(data, all, "moov") else { return .None }
@@ -214,7 +214,7 @@ priv fn read_config(description: [u8]) -> Option<Vec<u8>> {
 }
 
 /// The next packet, or `None` at the end or where the tables make no sense.
-fn Mp4Track.next(mut t: Mp4Track, data: [u8]) -> Option<Range> {
+pub fn Mp4Track.next(mut t: Mp4Track, data: [u8]) -> Option<Range> {
     if t.packet >= t.packets { return .None }
     while t.left_in_chunk == 0 {
         // A run says how long chunks are, from its first chunk until the next run.

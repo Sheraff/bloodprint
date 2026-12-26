@@ -5,16 +5,16 @@ priv const ROW_RING: u64 = 32
 
 /// The last `ROW_RING` rows of a summed-area table over the chroma image. Column 0 is always zero, so
 /// `area` needs no special case for the first column. A classifier looks back at most 17 rows.
-struct ChromaImage {
-    rows: u64
-    sums: [[f64; 13]; 32]
+pub struct ChromaImage {
+    priv rows: u64
+    priv sums: [[f64; 13]; 32]
 }
 
-fn ChromaImage.new() -> ChromaImage { ChromaImage { rows: 0, sums: [[0.0; 13]; 32] } }
+pub fn ChromaImage.new() -> ChromaImage { ChromaImage { rows: 0, sums: [[0.0; 13]; 32] } }
 
 /// Row `rows` holds the sum of image rows `0..rows`, so row 0 is the empty sum.
 @overflow(wrap)
-fn ChromaImage.push(mut image: ChromaImage, row: [f64; 12]) {
+pub fn ChromaImage.push(mut image: ChromaImage, row: [f64; 12]) {
     let above = image.sums[image.rows % ROW_RING]
     image.rows += 1
     let sums: [f64; 13] = [0.0; 13]
@@ -28,7 +28,7 @@ fn ChromaImage.push(mut image: ChromaImage, row: [f64; 12]) {
 
 @inline(always)
 @overflow(wrap)
-fn ChromaImage.area(image: ChromaImage, r1: u64, c1: u64, r2: u64, c2: u64) -> f64 {
+pub fn ChromaImage.area(image: ChromaImage, r1: u64, c1: u64, r2: u64, c2: u64) -> f64 {
     let top = image.sums[r1 % ROW_RING]
     let bottom = image.sums[r2 % ROW_RING]
     bottom[c2] - top[c2] - bottom[c1] + top[c1]
@@ -37,7 +37,7 @@ fn ChromaImage.area(image: ChromaImage, r1: u64, c1: u64, r2: u64, c2: u64) -> f
 /// The energies that classifier `c` compares in the window whose first row is `x`.
 @inline
 @overflow(wrap)
-fn ChromaImage.energies(image: ChromaImage, c: Classifier, x: u64) -> (f64, f64) {
+pub fn ChromaImage.energies(image: ChromaImage, c: Classifier, x: u64) -> (f64, f64) {
     let y = c.y
     let xe = x + c.width
     let ye = y + c.height
@@ -74,7 +74,7 @@ fn ChromaImage.energies(image: ChromaImage, c: Classifier, x: u64) -> (f64, f64)
 
 /// Two bits, Gray coded: between which thresholds `ln((1 + a) / (1 + b))` falls.
 @inline
-fn Classifier.quantize(c: Classifier, a: f64, b: f64) -> u32 {
+pub fn Classifier.quantize(c: Classifier, a: f64, b: f64) -> u32 {
     let value = 1.0 + a
     let unit = 1.0 + b
     if value < c.t1 * unit {
@@ -126,17 +126,17 @@ priv fn normalize(mut row: [f64; 12]) {
 }
 
 /// Drops audio until its average level over 55 samples (5 ms) passes a threshold.
-struct SilenceGate {
-    threshold: i32
-    open: bool = false
-    window: [i32; 55] = [0; 55]
-    at: u64 = 0
-    count: i32 = 0
-    sum: i32 = 0
+pub struct SilenceGate {
+    priv threshold: i32
+    priv open: bool = false
+    priv window: [i32; 55] = [0; 55]
+    priv at: u64 = 0
+    priv count: i32 = 0
+    priv sum: i32 = 0
 }
 
 /// How many leading samples of `input` to drop.
-fn SilenceGate.leading_silence(mut g: SilenceGate, input: [i16]) -> u64 {
+pub fn SilenceGate.leading_silence(mut g: SilenceGate, input: [i16]) -> u64 {
     if g.open { return 0 }
     for i in 0..input.len() {
         let x = input[i].to_i32()

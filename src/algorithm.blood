@@ -45,7 +45,7 @@ pub fn Algorithm.hop(a: Algorithm) -> u64 {
 }
 
 /// Leading audio quieter than this average level is dropped; only `Test4` does so.
-fn Algorithm.silence_threshold(a: Algorithm) -> Option<i32> {
+pub fn Algorithm.silence_threshold(a: Algorithm) -> Option<i32> {
     if a is .Test4 { .Some(50) } else { .None }
 }
 
@@ -58,14 +58,14 @@ pub fn Algorithm.delay(a: Algorithm) -> u64 {
 /// Upstream compares `ln((1 + a) / (1 + b))` with `t`; the thresholds here are `exp(t)`, so
 /// comparing `1 + a` with `t * (1 + b)` gives the same answer without the logarithm.
 @derive(Copy)
-struct Classifier {
-    kind: u8
-    y: u64
-    height: u64
-    width: u64
-    t0: f64
-    t1: f64
-    t2: f64
+pub struct Classifier {
+    priv kind: u8
+    priv y: u64
+    priv height: u64
+    priv width: u64
+    priv t0: f64
+    priv t1: f64
+    priv t2: f64
 }
 
 priv fn classifier(kind: u8, y: u64, height: u64, width: u64, t0: f64, t1: f64, t2: f64) -> Classifier {

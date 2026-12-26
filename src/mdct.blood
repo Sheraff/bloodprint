@@ -22,7 +22,7 @@ priv fn low_rate_step(rate: u64) -> u64 {
 }
 
 /// One end of a block's window, rising. The other end is one of these backwards.
-struct Slope {
+priv struct Slope {
     /// The first half of a long and of a short block, sampled at the low rate; the short one is empty for slopes
     /// that short blocks never have.
     long_rise: Vec<f32>
@@ -31,34 +31,34 @@ struct Slope {
     short_fall: Vec<f32>
 }
 
-struct BlockRenderer {
-    step: u64
+pub struct BlockRenderer {
+    priv step: u64
     /// Which of every `step` samples to keep.
-    phase: u64
-    long_size: u64
-    short_size: u64
-    long_bins: u64
-    short_bins: u64
-    slopes: Vec<Slope>
+    priv phase: u64
+    priv long_size: u64
+    priv short_size: u64
+    priv long_bins: u64
+    priv short_bins: u64
+    priv slopes: Vec<Slope>
     /// Per bin of a long block, its gain times cosine and sine of the input twiddle.
-    before: Vec<f32>
+    priv before: Vec<f32>
     /// Per low-rate sample of a long block, cosine and sine of the output twiddle, and where the DFT leaves it.
-    after: Vec<f32>
-    slots: Vec<u32>
+    priv after: Vec<f32>
+    priv slots: Vec<u32>
     /// Row `m` holds what each bin of a short block adds to low-rate sample `m`.
-    short_basis: Vec<f32>
-    spectra: Vec<f32>
-    jobs: [Job; 8]
-    waiting: u64
-    points: Vec<simd<f32, 8>>
+    priv short_basis: Vec<f32>
+    priv spectra: Vec<f32>
+    priv jobs: [Job; 8]
+    priv waiting: u64
+    priv points: Vec<simd<f32, 8>>
     /// Low-rate audio being overlapped, from low-rate sample `origin` on.
-    timeline: Vec<f32>
-    origin: u64
-    zeros: Vec<f32>
+    priv timeline: Vec<f32>
+    priv origin: u64
+    priv zeros: Vec<f32>
     /// Scratch space for a batch, lanes interleaved.
-    audio: Vec<f32>
+    priv audio: Vec<f32>
     /// Audio before this full-rate sample is complete once waiting blocks are rendered.
-    frontier: u64
+    priv frontier: u64
 }
 
 @derive(Copy)
@@ -81,7 +81,7 @@ priv fn resampler_gain(resampler: Downsampler, rate: u64, hz: f64) -> f64 {
 
 /// `None` for block sizes that do not divide well. Of every `low_rate_step(rate)` samples, the one at `phase` is kept.
 /// `heard_rate` is the rate at which `fpcalc` would have got the audio. The scales multiply the sums above.
-fn BlockRenderer.new(rate: u64, long_size: u64, short_size: u64, phase: u64, heard_rate: u64, long_scale: f64, short_scale: f64) -> Option<BlockRenderer> {
+pub fn BlockRenderer.new(rate: u64, long_size: u64, short_size: u64, phase: u64, heard_rate: u64, long_scale: f64, short_scale: f64) -> Option<BlockRenderer> {
     let step = low_rate_step(rate)
     let points = long_size / step
     if points > MAX_COMPLEX || points < 64 || short_size / step < 16 { return .None }
@@ -144,7 +144,7 @@ fn BlockRenderer.new(rate: u64, long_size: u64, short_size: u64, phase: u64, hea
 
 /// Add a window slope, given at the full rate, to be named by its index. The rest of a block's first half is
 /// zero before the slope and one after it.
-fn BlockRenderer.add_slope(mut r: BlockRenderer, rise: [f64]) {
+pub fn BlockRenderer.add_slope(mut r: BlockRenderer, rise: [f64]) {
     let (long_rise, long_fall) = sample_slope(rise, r.long_size / 2, r.step, r.phase)
     let short = rise.len() <= r.short_size / 2
     let (short_rise, short_fall) = sample_slope(rise, if short { r.short_size / 2 } else { 0 }, r.step, r.phase)
@@ -177,7 +177,7 @@ priv fn BlockRenderer.reach(mut r: BlockRenderer, start: u64, count: u64) -> (u6
 }
 
 /// Add a long block whose first sample is full-rate sample `start`. Only `spectrum[..long_bins]` is used.
-fn BlockRenderer.add_long(mut r: BlockRenderer, spectrum: [f32], start: u64, rise: u64, fall: u64) {
+pub fn BlockRenderer.add_long(mut r: BlockRenderer, spectrum: [f32], start: u64, rise: u64, fall: u64) {
     if r.waiting == 8 { r.render_waiting() }
     let at = r.waiting * r.long_bins
     let _ = std.slice.copy_from(mut r.spectra.slice_mut(at, at + r.long_bins), spectrum[0..r.long_bins])
@@ -187,7 +187,7 @@ fn BlockRenderer.add_long(mut r: BlockRenderer, spectrum: [f32], start: u64, ris
 
 /// Add a short block. Only `spectrum[..short_bins]` is used.
 @overflow(wrap)
-fn BlockRenderer.add_short(mut r: BlockRenderer, spectrum: [f32], start: u64, rise: u64, fall: u64) {
+pub fn BlockRenderer.add_short(mut r: BlockRenderer, spectrum: [f32], start: u64, rise: u64, fall: u64) {
     let count = r.short_size / r.step
     let (lead, at) = r.reach(start, count)
     let bins = r.short_bins
@@ -200,14 +200,14 @@ fn BlockRenderer.add_short(mut r: BlockRenderer, spectrum: [f32], start: u64, ri
 }
 
 /// Promise that the window of any later block is zero before full-rate sample `to`, and move audio that is complete to `out`.
-fn BlockRenderer.advance(mut r: BlockRenderer, to: u64, mut out: Vec<f32>) {
+pub fn BlockRenderer.advance(mut r: BlockRenderer, to: u64, mut out: Vec<f32>) {
     r.frontier = to
     if r.waiting == 8 { r.render_waiting() }
     if r.waiting == 0 { r.emit(mut out) }
 }
 
 /// Render what is waiting and move all audio before the frontier to `out`.
-fn BlockRenderer.flush(mut r: BlockRenderer, mut out: Vec<f32>) {
+pub fn BlockRenderer.flush(mut r: BlockRenderer, mut out: Vec<f32>) {
     if r.waiting > 0 { r.render_waiting() }
     r.emit(mut out)
 }

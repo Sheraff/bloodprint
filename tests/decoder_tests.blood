@@ -12,7 +12,7 @@ priv fn reference_mono() -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoErro
     out
 }
 
-fn largest_difference(a: [f32], b: [f32]) -> f32 {
+priv fn largest_difference(a: [f32], b: [f32]) -> f32 {
     let largest = 0.0f32
     for i in 0..std.num.min(a.len(), b.len()) { largest = std.f32.max(largest, (a[i] - b[i]).abs()) }
     largest
@@ -330,7 +330,10 @@ priv fn ffmpeg_exit_code(path: str, ignore_errors: bool) -> u8 needs { std.sys.P
 
 test "failures of FFmpeg are reported, whatever the file is called" {
     provide { std.sys.Host } {
-        if std.sys.which("ffmpeg", .BinaryOnly) is .None { return }
+        if std.sys.which("ffmpeg", .BinaryOnly) is .None {
+            std.test.skip("needs ffmpeg in PATH")
+            return
+        }
         // Five seconds of three channels, which are not decoded natively.
         let size = 5u64 * 11025 * 6
         let data: Vec<u8> = []

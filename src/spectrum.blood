@@ -35,7 +35,7 @@ priv fn twiddles() -> [f32; 3072] {
     table
 }
 
-const TWIDDLES: [f32; 3072] = twiddles()
+priv const TWIDDLES: [f32; 3072] = twiddles()
 
 /// Where the digit-reversed transform of `len` points leaves frequency `k`.
 priv fn output_slot(k: u64, len: u64) -> u64 {
@@ -61,7 +61,7 @@ priv struct ChromaTable {
 }
 
 priv const MIN_FREQ: f64 = 28.0
-const MAX_FREQ: f64 = 3520.0
+priv const MAX_FREQ: f64 = 3520.0
 
 /// The note (0 is A) of frequency `freq`.
 priv fn note_of(freq: f64) -> u64 {

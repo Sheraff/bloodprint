@@ -73,7 +73,7 @@ Chromaprint's own matcher accepts items that differ in up to 10 of 32 bits.
 `blood test` covers 86 of the 111 unit tests in Chromaprint's repository, with upstream's expected values. The other 25
 test code that has no counterpart here (helpers of the standard library, null pointers, configurable filters that
 nothing configures, and chroma interpolation and resampling, which no algorithm uses). Further tests check the
-decoders, the command line, and that damage is reported and does no harm. Two need `ffmpeg` and pass without testing anything if it is missing.
+decoders, the command line, and that damage is reported and does no harm. Two need `ffmpeg` and are skipped if it is missing.
 
 ## Differences from fpcalc
 
@@ -91,7 +91,7 @@ decoders, the command line, and that damage is reported and does no harm. Two ne
 
 ## Build
 
-Needs Blood 0.0.20 and Clang 16 or newer (`apt install clang`).
+Needs Blood 0.0.23 and Clang 16 or newer (`apt install clang`).
 
 ```sh
 blood test
