@@ -436,13 +436,21 @@ needs { std.sys.Process, std.sys.Env } fails { Stop } {
 /// The environment variable that names an original `fpcalc`.
 priv const FALLBACK: str = "FPCALC_FALLBACK"
 
+/// The system's words for why a file could not be opened.
+priv fn open_failure(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied => "Permission denied",
+        .NotPermitted => "Operation not permitted",
+        _ => "No such file or directory",
+    }
+}
+
 priv fn process(path: std.path.OsPath, o: Options)
 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
     let name = path.to_str_lossy()
     if name != "-" && !name.contains("://") {
         let fd = std.sys.Fs.open_os(path, .Read) catch {
-            std.sys.IoError { kind: .Denied, .. } => { fail usage_error("Could not open the input file (Permission denied)") },
-            _ => { fail usage_error("Could not open the input file (No such file or directory)") },
+            std.sys.IoError { kind, .. } => { fail usage_error("Could not open the input file (${open_failure(kind)})") },
         }
         defer std.sys.Fs.close_quiet(move fd)
         // Pipes and devices cannot be mapped, but the fallbacks can read those.

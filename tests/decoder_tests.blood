@@ -328,6 +328,12 @@ priv fn ffmpeg_exit_code(path: str, ignore_errors: bool) -> u8 needs { std.sys.P
     0
 }
 
+test "files that cannot be opened say why" {
+    assert open_failure(.NotFound) == "No such file or directory"
+    assert open_failure(.Denied) == "Permission denied"
+    assert open_failure(.NotPermitted) == "Operation not permitted"
+}
+
 test "failures of FFmpeg are reported, whatever the file is called" {
     provide { std.sys.Host } {
         if std.sys.which("ffmpeg", .BinaryOnly) is .None {
