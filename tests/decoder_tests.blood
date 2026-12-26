@@ -475,3 +475,40 @@ test "corrupt input neither traps nor hangs" (seed: u64) {
         }
     }
 }
+
+/// Bresenham's algorithm as the Vorbis specification gives it.
+priv fn bresenham(x0: u64, y0: i64, x1: u64, y1: i64, mut heights: Vec<i64>) {
+    let run = (x1 - x0).to_i64()
+    let rise = y1 - y0
+    let base = rise / run
+    let part = rise.abs() - base.abs() * run
+    let y = y0
+    let error = 0i64
+    for x in x0..x1 {
+        heights[x] = y
+        error += part
+        y += base
+        if error >= run {
+            error -= run
+            y += if rise < 0 { -1 } else { 1 }
+        }
+    }
+}
+
+test "Vorbis floors are drawn like Bresenham draws them" {
+    let curve = std.Vec.filled(32768, 0.0f32)
+    let heights = std.Vec.filled(32768, 0i64)
+    for run in [1u64, 2, 3, 5, 7, 16, 31, 64, 100, 255, 256, 257, 1000, 4095, 8192, 32767] {
+        for (y0, y1) in [
+            (0i64, 0i64), (0, 1), (1, 0), (0, 255), (255, 0), (17, 200), (200, 17), (90, 91), (128, 125), (255, 254),
+            (254, 1020), (1020, 3), (0, 262140), (262140, 0),
+        ] {
+            let x0 = 32768 - run
+            draw_line(x0, y0, 32768, y1, 32768, mut curve)
+            bresenham(x0, y0, 32768, y1, mut heights)
+            let wrong = 0u64
+            for x in x0..32768 { if curve[x] != DECIBELS[std.num.clamp(heights[x], 0, 255).to_u64()] { wrong += 1 } }
+            assert wrong == 0
+        }
+    }
+}

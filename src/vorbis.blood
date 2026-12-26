@@ -744,29 +744,28 @@ priv fn read_curve(
     true
 }
 
-/// Draw from `(x0, y0)` up to `x1`, not beyond `bins`, by Bresenham's algorithm, in decibels.
+/// Draw from `(x0, y0)` up to `x1`, not beyond `bins`, in decibels. The format asks for Bresenham's algorithm, whose
+/// `y` moves by `|rise| * k / run`, rounded down, after `k` steps. In 32.32 fixed point with the slope rounded up, that
+/// is exact for runs of up to 65536 (they are at most 32768 here), and no step has to wait for the one before.
 @overflow(wrap)
 priv fn draw_line(x0: u64, y0: i64, x1: u64, y1: i64, bins: u64, mut curve: [f32]) {
-    if x1 <= x0 { return }
-    let run = (x1 - x0).to_i64()
-    let rise = y1 - y0
-    let base = rise / run
-    let direction: i64 = if rise < 0 { -1 } else { 1 }
-    let part = (rise - base * run) * direction
-    let y = y0
-    let error = 0i64
-    for x in x0..std.num.min(x1, bins) {
-        curve[x] = DECIBELS[std.num.clamp(y, 0, 255).to_u64()]
-        error += part
-        // Without a branch: whether this step is due is anyone's guess.
-        let due: i64 = if error >= run { 1 } else { 0 }
-        error -= run * due
-        y += base + direction * due
+    let to = std.num.min(x1, bins)
+    if to <= x0 { return }
+    let run = x1 - x0
+    let direction: i64 = if y1 < y0 { -1 } else { 1 }
+    let slope = ((((y1 - y0) * direction).to_u64() << 32) + run - 1) / run
+    let moved = 0u64
+    for x in x0..to {
+        curve[x] = DECIBELS[std.num.clamp(y0 + direction * (moved >> 32).to_i64(), 0, 255).to_u64()]
+        moved += slope
     }
 }
 
 /// Add up a residue into `line0[..bins]` and `line1[..bins]` for the `count` channels in `chosen`.
 /// If `last`, stop once nothing useful remains.
+///
+/// Inlined into the decoding loop of `main.blood`, as Blood 0.0.23 would, it is slower.
+@inline(never)
 @overflow(wrap)
 priv fn read_residue(
     s: VorbisSetup, r: Residue, data: [u8], mut pos: u64, end: u64, chosen: [u64; 2], count: u64, silent: [bool; 2],
