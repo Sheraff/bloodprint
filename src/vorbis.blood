@@ -764,7 +764,7 @@ priv fn draw_line(x0: u64, y0: i64, x1: u64, y1: i64, bins: u64, mut curve: [f32
 /// Add up a residue into `line0[..bins]` and `line1[..bins]` for the `count` channels in `chosen`.
 /// If `last`, stop once nothing useful remains.
 ///
-/// Inlined into the decoding loop of `main.blood`, as Blood 0.0.24 would, it is slower.
+/// Inlined into the decoding loop of `main.blood`, as Blood 0.0.25 would, it is slower.
 @inline(never)
 @overflow(wrap)
 priv fn read_residue(

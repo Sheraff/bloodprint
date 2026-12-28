@@ -91,7 +91,7 @@ decoders, the command line, and that damage is reported and does no harm. Two ne
 
 ## Build
 
-Needs Blood 0.0.24 and Clang 16 or newer (`apt install clang`).
+Needs Blood 0.0.25 and Clang 16 or newer (`apt install clang`).
 
 ```sh
 blood test
