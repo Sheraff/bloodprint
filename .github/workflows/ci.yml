@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD: 0.0.26
+  BLOOD: 0.0.30
 
 jobs:
   test:
@@ -29,11 +29,11 @@ jobs:
           - arch: x64
             runner: ubuntu-24.04
             toolchain: linux-x86_64
-            checksum: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            checksum: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
           - arch: arm64
             runner: ubuntu-24.04-arm
             toolchain: linux-arm64
-            checksum: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            checksum: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
             # Builds that also run on a Raspberry Pi 4.
             cpu: generic
     env:
