@@ -40,7 +40,7 @@ Other formats go through a helper (see below) and take as long as the helper doe
 | | Bloodprint | fpcalc 1.6.2 |
 |---|---|---|
 | Binary, Linux x86-64 | 0.9 MB, needs glibc | 5.4 MB, static |
-| Binary, Linux arm64 | 1.0 MB, needs glibc | 2.8 MB |
+| Binary, Linux arm64 | 0.9 MB, needs glibc | 2.8 MB |
 | Memory it allocates | 0.4 to 1.2 MB | 1.5 to 5 MB |
 | Peak resident memory | 4 to 26 MB | 4 to 9 MB |
 
